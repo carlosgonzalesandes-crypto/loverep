@@ -12,6 +12,7 @@ Las secciones están marcadas con  # ====  para que las encuentres rápido.
 """
 import asyncio
 import base64
+import contextvars
 import glob
 import hashlib
 import html
@@ -171,6 +172,9 @@ def load_config():
         ig_proxy=_env("IG_PROXY", ""),                    # opcional: http://user:pass@host:port
         tz=ZoneInfo(_env("TZ_NAME", "America/Lima")),     # tu zona horaria
         pick_batch=int(_env("PICK_BATCH", "10")),          # perfiles marcados revisados por ronda
+        max_users=int(_env("MAX_USERS", "10")),             # personas (aparte de ti) que pueden usar el bot
+        max_recs=int(_env("MAX_RECORDINGS", "3")),          # lives grabándose a la vez
+        max_picks=int(_env("MAX_PICKS", "10")),             # cuentas marcadas por persona
         poll=int(_env("POLL_SECONDS", "45")),             # cada cuántos seg. busca lives nuevos
         max_runtime=int(_env("MAX_RUNTIME_MIN", "345")) * 60,  # turno de GitHub (máx 6h)
         segment=int(_env("SEGMENT_SECONDS", "3600")),     # un solo video por live hasta 1 hora
@@ -393,6 +397,23 @@ async def pick_best_streams(url):
 # ============================================================================
 # ESTADO CIFRADO (se guarda en la rama "state" de tu repo de GitHub)
 # ============================================================================
+USER_KEYS = ["ig_settings", "ig_user", "following", "following_names", "picks", "only", "library", "pks"]
+
+
+def new_user_data():
+    return {
+        "ig_settings": None,   # sesión de Instagram de esa persona
+        "ig_user": None,
+        "following": None,
+        "following_names": [],
+        "picks": [],           # cuentas marcadas
+        "only": [],            # si no está vacío: solo se graban estas
+        "library": {},         # cuenta -> videos guardados en su chat
+        "pks": {},
+        "profile": {},         # nombre, @usuario de Telegram, fechas, bloqueado, aceptó el aviso
+    }
+
+
 class State:
     def __init__(self):
         self.path = os.path.join(CFG.data_dir, "state.enc")
@@ -400,16 +421,8 @@ class State:
         self.fernet = Fernet(key)
         self.lock = threading.Lock()
         self.data = {
-            "ig_settings": None,   # sesión de Instagram
-            "ig_user": None,
             "tg_session": "",      # sesión del bot de Telegram
-            "topics": {},          # (en desuso)
-            "library": {},         # usuario -> videos guardados en este chat (id, fecha, duración, peso)
-            "only": [],            # si no está vacío: solo se graban estos
-            "pks": {},             # usuario -> id numérico (caché)
-            "following": None,     # cuántas cuentas sigues (se actualiza solo)
-            "following_names": [], # lista de cuentas que sigues (para elegir perfiles)
-            "picks": [],           # perfiles marcados para revisar uno por uno
+            "users": {},           # id de Telegram -> datos de cada persona (sesión de IG, biblioteca, etc.)
         }
         self._load()
 
@@ -421,6 +434,13 @@ class State:
             self.data.update(json.loads(raw))
         except InvalidToken:
             sys.exit("❌ STATE_KEY distinta a la usada antes. Usa la misma o borra la rama 'state'.")
+        # formato anterior (un solo dueño): pasar sus datos a la lista de usuarios
+        legacy = {k: self.data.pop(k) for k in USER_KEYS if k in self.data}
+        self.data.pop("topics", None)
+        if legacy and str(CFG.admin_id) not in self.data["users"]:
+            d = new_user_data()
+            d.update({k: v for k, v in legacy.items() if v is not None})
+            self.data["users"][str(CFG.admin_id)] = d
 
     def save(self, push=True):
         with self.lock:
@@ -940,6 +960,8 @@ class Recording:
         self.dropped = []
         self.upload_failed = False
         self.rc = None
+        self.owner = app.uid          # persona cuya sesión graba este live
+        self.subscribers = {self.owner}   # personas que recibirán el video (una sola grabación para todas)
         self.method = None            # "segmentos" o "ffmpeg"
         self.dash_note = None
         self.published = b.get("published")
@@ -956,15 +978,17 @@ class Recording:
         self.status_msg = None
         self.status_task = None
 
+    def reason(self):
+        if self.fail_reason:
+            return self.fail_reason
+        if self.upload_failed:
+            return "no se pudo subir el video a Telegram"
+        if self.dropped:
+            return "el video quedó demasiado corto (" + ", ".join(self.dropped) + ")"
+        return f"ffmpeg terminó sin producir video (código {self.rc})"
+
     def failure_text(self, ran):
-        reason = self.fail_reason
-        if not reason:
-            if self.upload_failed:
-                reason = "no se pudo subir el video a Telegram"
-            elif self.dropped:
-                reason = "el video quedó demasiado corto (" + ", ".join(self.dropped) + ")"
-            else:
-                reason = f"ffmpeg terminó sin producir video (código {self.rc})"
+        reason = self.reason()
         lines = [
             f"⚠️ No pude grabar el live de @{self.user} (estuve {fmt_dur(ran)} intentándolo).",
             f"Motivo: {reason}",
@@ -1112,10 +1136,11 @@ class Recording:
                 opts.update(top["fp"]["all"])
             self.qual_options = sorted(opts)
         try:
-            await self.app.notify(
+            if self.app.uid == CFG.admin_id:
+                await self.app.notify(
                 f"📋 Calidad del live de @{self.user}: elegí {self.quality or '?'}"
                 f"{' (con ffmpeg)' if self.force_ffmpeg else ''}\n" + "\n".join(report)
-            )
+                )
         except Exception:
             pass
         return url, mpd
@@ -1417,7 +1442,8 @@ class Recording:
             self.uploading += 1
             try:
                 meta = {"kind": "live", "when": part_start.isoformat(), "size": os.path.getsize(p),
-                        "part": (f"{part_no}.{i + 1}" if len(pieces) > 1 else part_no)}
+                        "part": (f"{part_no}.{i + 1}" if len(pieces) > 1 else part_no),
+                        "subs": sorted(self.subscribers)}
                 ok = await self.app.upload_video(self.user, p, caption, d, pw, ph, thumb, meta)
             finally:
                 self.uploading -= 1
@@ -1434,101 +1460,136 @@ class Recording:
 
 
 # ============================================================================
-# APP PRINCIPAL: Telegram + bucle que busca lives
+# USUARIOS: cada persona tiene su propia sesión de Instagram, cuentas marcadas y biblioteca
 # ============================================================================
-class App:
-    def __init__(self):
-        self.state = State()
-        self.ig = Instagram(self.state)
-        self.client = TelegramClient(
-            StringSession(self.state.data.get("tg_session", "")), CFG.api_id, CFG.api_hash
-        )
-        self.chat = None
-        self.tz = CFG.tz
-        self.t0 = time.time()
-        self.active = {}          # id del live -> Recording
-        self.cooldown = {}        # id del live -> timestamp hasta el que no reintenta
+CUR = contextvars.ContextVar("cur_ctx", default=None)   # persona a la que se está atendiendo
+
+
+class UserStore:
+    """Hace que la clase Instagram guarde sus datos dentro del registro de cada persona."""
+    def __init__(self, state, data):
+        self._state = state
+        self.data = data
+
+    def save(self, push=True):
+        self._state.save(push)
+
+
+class UserCtx:
+    def __init__(self, app, uid, data):
+        for k, v in new_user_data().items():
+            data.setdefault(k, v)
+        self.uid = uid
+        self.data = data
+        self.ig = Instagram(UserStore(app.state, data))
+        self.active = {}            # id del live -> Recording (propio o compartido)
+        self.cooldown = {}
         self.notified = set()
-        self.stop_event = asyncio.Event()
-        self.topic_lock = asyncio.Lock()
-        self.upload_sem = asyncio.Semaphore(2)
-        self.use_topics = False    # todo llega al chat privado con el bot
-        self.session_alert_sent = False
-        self.pending = None       # lo que espera el menú (enlace, usuarios…)
         self.unparsed_seen = set()
         self.fail_count = {}
         self.fail_notified = set()
-        self.last_sent = None
+        self.session_alert_sent = False
+        self.pending = None         # lo que espera el menú de esa persona
         self.acc_cache = {}
+        self.last_sent = None
+        self.poller = None
+
+
+def _ctx_attr(name):
+    def get(self):
+        return getattr(self.ctx, name)
+
+    def set_(self, v):
+        setattr(self.ctx, name, v)
+    return property(get, set_)
+
+
+# ============================================================================
+# APP PRINCIPAL: Telegram + bucle que busca lives
+# ============================================================================
+class App:
+    # estos atributos siempre son de la persona que se está atendiendo
+    uid = _ctx_attr("uid")
+    udata = _ctx_attr("data")
+    ig = _ctx_attr("ig")
+    active = _ctx_attr("active")
+    cooldown = _ctx_attr("cooldown")
+    notified = _ctx_attr("notified")
+    unparsed_seen = _ctx_attr("unparsed_seen")
+    fail_count = _ctx_attr("fail_count")
+    fail_notified = _ctx_attr("fail_notified")
+    session_alert_sent = _ctx_attr("session_alert_sent")
+    pending = _ctx_attr("pending")
+    acc_cache = _ctx_attr("acc_cache")
+    last_sent = _ctx_attr("last_sent")
+
+    def __init__(self):
+        self.state = State()
+        self.users = {}              # id de Telegram -> UserCtx
+        self.global_recs = {}        # id del live -> Recording (una sola grabación por live)
+        for uid_s, d in self.state.data["users"].items():
+            self.users[int(uid_s)] = UserCtx(self, int(uid_s), d)
+        if CFG.admin_id not in self.users:
+            self._make_ctx(CFG.admin_id)
+        self.client = TelegramClient(
+            StringSession(self.state.data.get("tg_session", "")), CFG.api_id, CFG.api_hash
+        )
+        self.tz = CFG.tz
+        self.t0 = time.time()
+        self.stop_event = asyncio.Event()
+        self.upload_sem = asyncio.Semaphore(2)
         self.client.parse_mode = "html"
 
-    # ---------- Telegram ----------
-    async def notify(self, text):
-        try:
-            await self.client.send_message(CFG.admin_id, text, parse_mode=None)
-        except Exception as e:
-            log.warning("No pude avisar al admin: %s", e)
+    @property
+    def ctx(self):
+        c = CUR.get()
+        return c if c is not None else self.users[CFG.admin_id]
 
-    async def resolve_chat(self):
+    def _make_ctx(self, uid):
+        d = new_user_data()
+        d["profile"]["joined"] = datetime.now(CFG.tz).isoformat()
+        self.state.data["users"][str(uid)] = d
+        ctx = UserCtx(self, uid, d)
+        self.users[uid] = ctx
+        return ctx
+
+    # ---------- Telegram ----------
+    async def notify(self, text, uid=None):
         try:
-            return await self.client.get_input_entity(CFG.chat_id)
-        except Exception:
-            pass
-        try:
-            cid = int(str(CFG.chat_id).replace("-100", "", 1))
-            r = await self.client(GetChannelsRequest([InputChannel(cid, 0)]))
-            ch = r.chats[0]
-            return InputPeerChannel(ch.id, ch.access_hash)
+            await self.client.send_message(uid or self.uid, text, parse_mode=None)
         except Exception as e:
-            sys.exit(f"❌ No encuentro el grupo {CFG.chat_id}. ¿El bot está dentro y es admin? ({e})")
+            log.warning("No pude avisar a %s: %s", uid or self.uid, e)
+
+    async def notify_admin(self, text):
+        await self.notify(text, CFG.admin_id)
 
     async def ensure_topic(self, user):
-        async with self.topic_lock:
-            if not self.use_topics:
-                return None
-            topics = self.state.data["topics"]
-            if user in topics:
-                return topics[user]
-            try:
-                res = await self.client(make_topic_request(self.chat, f"@{user}"))
-                tid = None
-                for u in getattr(res, "updates", []):
-                    m = getattr(u, "message", None)
-                    if m is not None and getattr(m, "id", None):
-                        tid = m.id
-                        break
-                if tid is None:
-                    for u in getattr(res, "updates", []):
-                        if u.__class__.__name__ == "UpdateMessageID":
-                            tid = u.id
-                if tid is None:
-                    raise RuntimeError("no obtuve el id del tema")
-                topics[user] = tid
-                await asyncio.to_thread(self.state.save)
-                return tid
-            except Exception as e:
-                self.use_topics = False
-                await self.notify(
-                    "⚠️ No pude crear temas por usuario en el grupo.\n"
-                    "Activa 'Temas' en el grupo y da al bot permiso 'Administrar temas'.\n"
-                    f"Mientras tanto subo todo al chat general con hashtags. ({str(e)[:150]})"
-                )
-                return None
+        return None   # todo llega al chat privado de cada persona, sin temas
 
     async def upload_video(self, user, path, caption, dur, w, h, thumb, meta=None):
         async with self.upload_sem:
             for attempt in range(1, 4):
                 try:
                     tid = await self.ensure_topic(user)
+                    uid = self.uid
                     sent = await self.client.send_file(
-                        self.chat, path, caption=caption, thumb=thumb, reply_to=tid,
+                        uid, path, caption=caption, thumb=thumb, reply_to=tid,
                         attributes=[DocumentAttributeVideo(
                             duration=int(dur), w=w, h=h, supports_streaming=True)],
                         force_document=False, part_size_kb=512, parse_mode=None,
                     )
                     self.last_sent = sent
                     if meta:
-                        await self.library_add(user, sent, dur, meta)
+                        await self.library_add_for(uid, user, sent, dur, meta)
+                        for sub in meta.get("subs", []):
+                            if sub == uid:
+                                continue
+                            try:
+                                fwd = await self.client.forward_messages(sub, sent)
+                                m2 = fwd[0] if isinstance(fwd, (list, tuple)) else fwd
+                                await self.library_add_for(sub, user, m2, dur, meta)
+                            except Exception as e:
+                                log.warning("No pude reenviar el video a %s: %s", sub, e)
                     return True
                 except Exception as e:
                     log.warning("Subida falló (intento %d): %s", attempt, e)
@@ -1538,7 +1599,7 @@ class App:
     # ---------- filtros ----------
     def allowed(self, user):
         u = user.lower()
-        d = self.state.data
+        d = self.udata
         return (not d["only"]) or (u in d["only"])
 
     # ---------- enlaces / búsqueda manual ----------
@@ -1565,8 +1626,16 @@ class App:
                     f"(código {status}). Probablemente ya terminó.")
         if 'type="static"' in mpd:
             return f"⚪ El live de @{html.escape(b['username'])} ya terminó, no se puede grabar en directo."
+        grec = self.global_recs.get(b["id"])
+        if grec and not grec.finished:
+            grec.subscribers.add(self.uid)
+            self.active[b["id"]] = grec
+            return "ℹ️ Ese live ya se está grabando; también te mandaré el video a ti."
+        if len(self.global_recs) >= CFG.max_recs:
+            return f"⚠️ El bot ya está grabando {CFG.max_recs} lives a la vez. Intenta en unos minutos."
         rec = Recording(self, b, manual=True)
         self.active[b["id"]] = rec
+        self.global_recs[b["id"]] = rec
         rec.task = asyncio.create_task(self._run_rec(rec))
         self.notified.add(b["id"])
         return (f"🔴 Grabando el live de @{html.escape(b['username'])} en máxima calidad…\n"
@@ -1585,13 +1654,13 @@ class App:
             return
         if n is None:
             return
-        prev = self.state.data.get("following")
+        prev = self.udata.get("following")
         if prev is not None and n != prev:
             diff = n - prev
             signo = "+" if diff > 0 else ""
             await self.notify(f"👥 Cambió la cantidad de cuentas que sigues: {prev} → {n} ({signo}{diff})")
         if n != prev:
-            self.state.data["following"] = n
+            self.udata["following"] = n
             await asyncio.to_thread(self.state.save)
 
     def following_line(self):
@@ -1644,24 +1713,14 @@ class App:
                 try:
                     tid = await self.ensure_topic(user)
                     sent = await self.client.send_file(
-                        self.chat, path, caption=caption, reply_to=tid, parse_mode=None
+                        self.uid, path, caption=caption, reply_to=tid, parse_mode=None
                     )
                     self.last_sent = sent
                     return True
                 except Exception as e:
                     log.warning("Subida de foto falló (intento %d): %s", attempt, e)
-                    if "TOPIC" in str(e).upper():
-                        self.state.data["topics"].pop(user, None)
                     await asyncio.sleep(3 * attempt)
             return False
-
-    def message_link(self, user, msg):
-        cid = str(CFG.chat_id)
-        cid = cid[4:] if cid.startswith("-100") else cid.lstrip("-")
-        tid = self.state.data["topics"].get(user)
-        if tid:
-            return f"https://t.me/c/{cid}/{tid}/{msg.id}"
-        return f"https://t.me/c/{cid}/{msg.id}"
 
     async def deliver_files(self, files):
         sent, msgs = 0, []
@@ -1743,8 +1802,11 @@ class App:
         except Exception:
             return "?"
 
-    async def library_add(self, user, sent, dur, meta):
-        lib = self.state.data.setdefault("library", {})
+    async def library_add_for(self, uid, user, sent, dur, meta):
+        ctx = self.users.get(uid)
+        if ctx is None:
+            return
+        lib = ctx.data.setdefault("library", {})
         lib.setdefault(user.lower(), []).append({
             "id": sent.id, "when": meta.get("when"), "kind": meta.get("kind", "live"),
             "dur": int(dur or 0), "size": int(meta.get("size") or 0), "part": meta.get("part"),
@@ -1752,7 +1814,7 @@ class App:
         await asyncio.to_thread(self.state.save)
 
     def account_menu(self, user):
-        n = len(self.state.data.get("library", {}).get(user, []))
+        n = len(self.udata.get("library", {}).get(user, []))
         text = (f"👤 <b>@{html.escape(user)}</b>\n"
                 f"📼 Videos guardados aquí: <b>{n}</b>\n\n¿Qué quieres hacer?")
         B = Button.inline
@@ -1797,7 +1859,7 @@ class App:
     def library_screen(self, user, page):
         B = Button.inline
         back = [B("⬅️ Cuenta", f"acc:{user}".encode())]
-        lib = list(reversed(self.state.data.get("library", {}).get(user, [])))
+        lib = list(reversed(self.udata.get("library", {}).get(user, [])))
         if not lib:
             return f"📼 <b>@{html.escape(user)}</b>\n\nTodavía no hay videos guardados de esta cuenta.", [back]
         PAGE = 6
@@ -1840,7 +1902,7 @@ class App:
         return [Button.inline("⬅️ Menú", b"menu")]
 
     def menu_text(self):
-        d = self.state.data
+        d = self.udata
         ig = ("@" + html.escape(str(self.ig.user))) if self.ig.ok else "❌ sin sesión"
         modo = f"solo {len(d['only'])} cuenta(s)" if d["only"] else "todas las que sigues"
         left = max(0, CFG.max_runtime - (time.time() - self.t0))
@@ -1865,7 +1927,7 @@ class App:
             [B("📋 Perfiles a grabar", b"perfiles"), B("🔑 Sesión IG", b"sesion")],
             [B("🩺 Diagnóstico", b"diag"), B("🔬 Probar detección", b"probe")],
             [B("❓ Ayuda", b"ayuda")],
-        ]
+        ] + ([[B("👥 Usuarios", b"users")]] if self.uid == CFG.admin_id else [])
 
     def estado_text(self):
         ig = ("@" + html.escape(str(self.ig.user))) if self.ig.ok else "❌ sin sesión"
@@ -1894,7 +1956,7 @@ class App:
     async def screen(self, key, event):
         """Devuelve (texto, botones) de cada pantalla del menú."""
         B = Button.inline
-        d = self.state.data
+        d = self.udata
         back = self._back()
         if key == "menu":
             await self.refresh_following()
@@ -2015,7 +2077,59 @@ class App:
             ig = ("@" + html.escape(str(self.ig.user))) if self.ig.ok else "❌ sin sesión"
             return (
                 f"🔑 <b>Sesión de Instagram</b>\n\nAhora: {ig}\n\nElige cómo iniciar sesión:"
-            ), [[B("🍪 Con sessionid", b"sesion_sid")], [B("🔑 Usuario y clave", b"sesion_login")], back]
+            ), [[B("🍪 Con sessionid", b"sesion_sid")], [B("🔑 Usuario y clave", b"sesion_login")],
+                [B("🗑 Cerrar sesión y borrar mis datos", b"mydel")], back]
+        if key == "mydel":
+            return (
+                "🗑 <b>¿Borrar mis datos?</b>\n\nSe cerrará tu sesión de Instagram y se borrarán tu lista de cuentas "
+                "marcadas y tu biblioteca. Los videos que ya están en este chat no se borran."
+            ), [[B("Sí, borrar", b"mydelok")], [B("Cancelar", b"sesion")]]
+        if key == "users" or key.startswith("user:") or key.startswith("udel:"):
+            if self.uid != CFG.admin_id:
+                return self.menu_text(), self.menu_buttons()
+            if key == "users":
+                ordered = sorted(self.users.values(), key=lambda c: c.data["profile"].get("last", ""), reverse=True)
+                rows = []
+                for c in ordered[:30]:
+                    pr = c.data["profile"]
+                    nvid = sum(len(v) for v in c.data["library"].values())
+                    tag = " (tú)" if c.uid == CFG.admin_id else ""
+                    blk = " 🚫" if pr.get("blocked") else ""
+                    ig_ok = "✔️" if c.ig.ok else "✖️"
+                    rows.append([B(f"{pr.get('name') or c.uid}{tag}{blk} · IG {ig_ok} · 📼 {nvid}", f"user:{c.uid}".encode())])
+                text = (f"👥 <b>Usuarios</b> ({len(self.users) - 1} de {CFG.max_users} + tú)\n"
+                        "Toca uno para ver los detalles.")
+                return text, rows + [back]
+            tuid = int(key.split(":", 1)[1])
+            c = self.users.get(tuid)
+            if not c:
+                return "Esa persona ya no está en la lista.", [[B("⬅️ Usuarios", b"users")]]
+            pr = c.data["profile"]
+            e = html.escape
+            tg = f"@{pr['username']}" if pr.get("username") else "sin @"
+            lib = c.data["library"]
+            nvid = sum(len(v) for v in lib.values())
+            size = sum(x.get("size", 0) for v in lib.values() for x in v)
+            if key.startswith("udel:"):
+                return (f"🗑 <b>¿Borrar los datos de {e(pr.get('name') or str(tuid))}?</b>\n\n"
+                        "Se cerrará su sesión de Instagram y se quitará de la lista. Sus videos siguen en su chat."), \
+                    [[B("Sí, borrar", f"udelok:{tuid}".encode())], [B("Cancelar", f"user:{tuid}".encode())]]
+            lines = [
+                f"👤 <b>{e(pr.get('name') or str(tuid))}</b> ({e(tg)})",
+                f"🆔 {tuid}",
+                f"📅 Se unió: {self._when(pr.get('joined'))}",
+                f"🕒 Última actividad: {self._when(pr.get('last'))}",
+                f"📸 Instagram: {'@' + e(str(c.ig.user)) if c.ig.ok else 'no conectado'}",
+                f"📋 Cuentas marcadas: {len(c.data['picks'])}",
+                f"🔴 Grabando ahora: {len(c.active)}",
+                f"📼 Videos: {nvid} · {fmt_size(size)}",
+                f"Estado: {'🚫 bloqueado' if pr.get('blocked') else '✅ activo'}",
+            ]
+            buttons = []
+            if tuid != CFG.admin_id:
+                buttons.append([B("✅ Desbloquear" if pr.get("blocked") else "🚫 Bloquear", f"ublock:{tuid}".encode())])
+                buttons.append([B("🗑 Borrar sus datos", f"udel:{tuid}".encode())])
+            return "\n".join(lines), buttons + [[B("⬅️ Usuarios", b"users")]]
         if key == "sesion_sid":
             if not event.is_private:
                 return "Usa esto solo en el chat privado conmigo.", [back]
@@ -2031,7 +2145,7 @@ class App:
             return self.HELP, [back]
         return self.menu_text(), self.menu_buttons()
 
-    async def on_callback(self, event):
+    async def _on_callback(self, event):
         data = event.data.decode()
         try:
             await event.answer()
@@ -2040,33 +2154,70 @@ class App:
         self.pending = None
         if data == "noop":
             return
+        is_admin = self.uid == CFG.admin_id
+        if data == "accept":
+            self.udata["profile"]["accepted"] = True
+            await asyncio.to_thread(self.state.save)
+            data = "menu"
+        elif data.startswith("ublock:") and is_admin:
+            tuid = int(data[7:])
+            c = self.users.get(tuid)
+            if c and tuid != CFG.admin_id:
+                pr = c.data["profile"]
+                pr["blocked"] = not pr.get("blocked")
+                if pr["blocked"]:
+                    for rec in list(c.active.values()):
+                        if rec.owner == tuid:
+                            rec.request_stop()
+                await asyncio.to_thread(self.state.save)
+            data = f"user:{tuid}"
+        elif data.startswith("udelok:") and is_admin:
+            tuid = int(data[7:])
+            if tuid != CFG.admin_id:
+                await self.wipe_user(tuid)
+            data = "users"
+        elif data == "mydelok":
+            await self.wipe_user(self.uid)
+            if not is_admin:
+                try:
+                    await event.edit("🗑 Listo: cerré tu sesión y borré tus datos. Si quieres volver a usar el bot, envía /start.", buttons=None)
+                except Exception:
+                    pass
+                return
+            data = "sesion"
         if data.startswith("play:"):
             mid = int(data[5:])
             try:
-                await self.client.forward_messages(CFG.admin_id, [mid], from_peer=CFG.admin_id)
+                await self.client.forward_messages(self.uid, [mid], from_peer=self.uid)
             except Exception as e:
                 log.warning("No pude reenviar el video %s: %s", mid, e)
-                for items in self.state.data.get("library", {}).values():
+                for items in self.udata.get("library", {}).values():
                     items[:] = [x for x in items if x.get("id") != mid]
                 await asyncio.to_thread(self.state.save)
                 await self.notify("⚠️ No pude enviarte ese video (¿lo borraste del chat?). Lo quité de la lista.")
             return
         if data.startswith("pick:"):
             _, u, pg = data.split(":", 2)
-            picks = self.state.data.setdefault("picks", [])
+            picks = self.udata.setdefault("picks", [])
             if u in picks:
                 picks.remove(u)
+            elif len(picks) >= CFG.max_picks and not is_admin:
+                await self.notify(f"⚠️ Puedes marcar hasta {CFG.max_picks} cuentas.")
             else:
                 picks.append(u)
             await asyncio.to_thread(self.state.save)
             data = f"perfiles:{pg}"
         elif data == "perfiles_reload":
-            self.state.data["following_names"] = []
+            self.udata["following_names"] = []
             data = "perfiles:0"
         if data.startswith("stop:"):
             rec = self.active.get(data[5:])
             if rec:
-                rec.request_stop()
+                if rec.owner == self.uid:
+                    rec.request_stop()
+                else:   # solo estaba recibiendo copia: me desuscribo
+                    rec.subscribers.discard(self.uid)
+                    self.active.pop(rec.id, None)
             data = "vivo"
         text, buttons = await self.screen(data, event)
         try:
@@ -2074,6 +2225,108 @@ class App:
         except Exception as e:
             if "not modified" not in str(e).lower():
                 log.warning("No pude editar el menú: %s", e)
+
+    # ---------- varias personas: acceso, aviso de privacidad y lista de usuarios ----------
+    WELCOME = (
+        "👋 <b>Bienvenido al Grabador de lives de Instagram</b>\n\n"
+        "Con este bot puedes grabar lives, descargar historias y publicaciones, y ver información de cuentas.\n\n"
+        "⚠️ <b>Antes de empezar, lee esto:</b>\n"
+        "• Para funcionar necesita que conectes <b>tu propia cuenta de Instagram</b>. Te recomiendo usar una cuenta secundaria.\n"
+        "• Tu sesión se guarda <b>cifrada</b>, pero quien administra este bot tiene la clave y técnicamente podría leerla.\n"
+        "• Instagram no permite oficialmente este tipo de automatización: tu cuenta podría recibir avisos o bloqueos.\n"
+        "• Puedes borrar tus datos cuando quieras desde 🔑 Sesión IG."
+    )
+
+    async def deny(self, event, text):
+        try:
+            if hasattr(event, "answer"):
+                await event.answer(text, alert=True)
+            else:
+                await event.respond(text, parse_mode=None)
+        except Exception:
+            pass
+
+    def start_poller(self, ctx):
+        ctx.poller = asyncio.create_task(self.poll_user(ctx))
+
+    async def gate(self, event, allow_unaccepted=False):
+        """Identifica a la persona, la registra si es nueva y aplica límites y bloqueos."""
+        uid = event.sender_id
+        if uid is None or not event.is_private:
+            return None
+        ctx = self.users.get(uid)
+        is_new = ctx is None
+        if is_new:
+            if uid != CFG.admin_id and len(self.users) - 1 >= CFG.max_users:
+                await self.deny(event, "El bot está lleno por ahora. Intenta más tarde.")
+                return None
+            ctx = self._make_ctx(uid)
+            self.start_poller(ctx)
+        prof = ctx.data["profile"]
+        try:
+            sender = await event.get_sender()
+            name = " ".join(x for x in (getattr(sender, "first_name", None), getattr(sender, "last_name", None)) if x) or str(uid)
+            username = getattr(sender, "username", None) or ""
+        except Exception:
+            name, username = prof.get("name") or str(uid), prof.get("username", "")
+        changed = is_new or prof.get("name") != name or prof.get("username") != username
+        prof.update(name=name, username=username, last=datetime.now(CFG.tz).isoformat())
+        if changed:
+            await asyncio.to_thread(self.state.save)
+        if is_new and uid != CFG.admin_id:
+            tg = f"@{username}" if username else "sin @"
+            await self.notify(f"👤 Nuevo usuario: {name} ({tg}) · id {uid}", CFG.admin_id)
+        if prof.get("blocked") and uid != CFG.admin_id:
+            await self.deny(event, "⛔ Tu acceso a este bot fue desactivado.")
+            return None
+        if uid != CFG.admin_id and not prof.get("accepted") and not allow_unaccepted:
+            await event.respond(self.WELCOME, buttons=[[Button.inline("✅ Entiendo y continúo", b"accept")]])
+            return None
+        return ctx
+
+    async def on_message(self, event):
+        ctx = await self.gate(event)
+        if ctx is None:
+            return
+        CUR.set(ctx)
+        await self._on_message(event)
+
+    async def on_callback(self, event):
+        raw = event.data.decode() if getattr(event, "data", None) else ""
+        ctx = await self.gate(event, allow_unaccepted=(raw == "accept"))
+        if ctx is None:
+            try:
+                await event.answer()
+            except Exception:
+                pass
+            return
+        CUR.set(ctx)
+        await self._on_callback(event)
+
+    async def wipe_user(self, uid):
+        """Cierra la sesión de Instagram y borra los datos de una persona."""
+        c = self.users.get(uid)
+        if not c:
+            return
+        for rec in list(c.active.values()):
+            if rec.owner == uid:
+                rec.request_stop()
+            else:
+                rec.subscribers.discard(uid)
+        c.active.clear()
+        if c.poller:
+            c.poller.cancel()
+        if uid == CFG.admin_id:
+            prof = c.data.get("profile", {})
+            c.data.clear()
+            c.data.update(new_user_data())
+            c.data["profile"] = prof
+            c.ig = Instagram(UserStore(self.state, c.data))
+            self.start_poller(c)
+        else:
+            self.users.pop(uid, None)
+            self.state.data["users"].pop(str(uid), None)
+        await asyncio.to_thread(self.state.save)
 
     # ---------- mensajes y comandos ----------
     async def _try_delete(self, event):
@@ -2091,14 +2344,14 @@ class App:
                 out.append(u)
         return out
 
-    async def on_message(self, event):
+    async def _on_message(self, event):
         text = (event.raw_text or "").strip()
         if not text:
             return
         if text.startswith("/"):
             return await self.on_command(event, text)
         pend, self.pending = self.pending, None
-        d = self.state.data
+        d = self.udata
         back = [self._back()]
         if pend in ("sessionid", "login") and not event.is_private:
             return
@@ -2136,7 +2389,7 @@ class App:
         cmd, *args = text.split()
         cmd = cmd.split("@")[0].lower()
         reply = event.reply
-        d = self.state.data
+        d = self.udata
         back = [self._back()]
         self.pending = None
 
@@ -2209,7 +2462,7 @@ class App:
     async def _run_rec(self, rec):
         try:
             rec.status_msg = await self.client.send_message(
-                CFG.admin_id, self.rec_status_text(rec), parse_mode=None
+                self.uid, self.rec_status_text(rec), parse_mode=None
             )
             rec.status_task = asyncio.create_task(self._status_loop(rec))
         except Exception as e:
@@ -2222,6 +2475,11 @@ class App:
         finally:
             rec.finished = True
             self.active.pop(rec.id, None)
+            self.global_recs.pop(rec.id, None)
+            for sub in rec.subscribers:
+                c = self.users.get(sub)
+                if c:
+                    c.active.pop(rec.id, None)
             if rec.status_task:
                 rec.status_task.cancel()
             if rec.status_msg:
@@ -2233,12 +2491,19 @@ class App:
             if ran < 90:
                 self.cooldown[rec.id] = time.time() + 90
             if rec.sent:
-                await self.notify(f"✅ Live de @{rec.user} guardado en Telegram ({rec.sent} parte/s).")
+                for sub in rec.subscribers:
+                    await self.notify(f"✅ Live de @{rec.user} guardado en Telegram ({rec.sent} parte/s).", sub)
             else:
                 self.fail_count[rec.id] = self.fail_count.get(rec.id, 0) + 1
                 if rec.id not in self.fail_notified:
                     self.fail_notified.add(rec.id)
-                    await self.notify(rec.failure_text(ran))
+                    if self.uid == CFG.admin_id:
+                        await self.notify(rec.failure_text(ran))
+                    else:
+                        name = self.udata["profile"].get("name") or self.uid
+                        for sub in rec.subscribers:
+                            await self.notify(f"⚠️ No pude grabar el live de @{rec.user}. Motivo: {rec.reason()}", sub)
+                        await self.notify_admin(f"(usuario {name}) " + rec.failure_text(ran))
 
     async def handle_lives(self, lives):
         now = time.time()
@@ -2252,13 +2517,30 @@ class App:
                 continue
             if self.fail_count.get(bid, 0) >= 3:
                 continue   # falló 3 veces: no insisto con este live
+            grec = self.global_recs.get(bid)
+            if grec and not grec.finished:
+                # otra persona ya lo está grabando: me sumo y recibiré el video también
+                grec.subscribers.add(self.uid)
+                self.active[bid] = grec
+                self.notified.add(bid)
+                await self.notify(f"🔴 @{b['username']} está en vivo. Ya se está grabando y te mandaré el video al terminar.")
+                continue
+            if len(self.global_recs) >= CFG.max_recs:
+                if bid not in self.notified:
+                    self.notified.add(bid)
+                    await self.notify(f"⚠️ @{b['username']} está en vivo, pero el bot ya está grabando "
+                                      f"{CFG.max_recs} lives a la vez y no pude tomar este.")
+                continue
             rec = Recording(self, b)
             self.active[bid] = rec
+            self.global_recs[bid] = rec
             rec.task = asyncio.create_task(self._run_rec(rec))
             self.notified.add(bid)
         for bid, rec in list(self.active.items()):
             if bid in current:
                 continue
+            if rec.owner != self.uid:
+                continue   # solo la sesión de quien graba decide cuándo termina
             if rec.manual:
                 alive = await asyncio.to_thread(self.ig.broadcast_alive, bid)
                 if alive is False:
@@ -2272,7 +2554,8 @@ class App:
             if rec.missing >= 3:
                 rec.request_stop()
 
-    async def poll_loop(self):
+    async def poll_user(self, ctx):
+        CUR.set(ctx)
         errors = 0
         last_save = time.time()
         last_follow = 0.0
@@ -2290,10 +2573,13 @@ class App:
                     key = u.split(":")[0]
                     if key not in self.unparsed_seen:
                         self.unparsed_seen.add(key)
-                        await self.notify(
-                            "⚠️ Detecté un live pero no pude leer su enlace de video. "
-                            "Mándale este mensaje a Claude para arreglarlo:\n" + u[:700]
-                        )
+                        if self.uid == CFG.admin_id:
+                            await self.notify(
+                                "⚠️ Detecté un live pero no pude leer su enlace de video. "
+                                "Mándale este mensaje a Claude para arreglarlo:\n" + u[:700]
+                            )
+                        else:
+                            await self.notify_admin(f"(usuario {self.udata['profile'].get('name')}) ⚠️ live sin enlace: " + u[:600])
                 if time.time() - last_follow > 1800:
                     last_follow = time.time()
                     await self.refresh_following(force=True)
@@ -2324,14 +2610,10 @@ class App:
         await self.client.start(bot_token=CFG.bot_token)
         self.state.data["tg_session"] = self.client.session.save()
         await asyncio.to_thread(self.state.save)
-        self.chat = CFG.admin_id
-
         self.client.add_event_handler(
-            self.on_message, events.NewMessage(incoming=True, from_users=CFG.admin_id)
+            self.on_message, events.NewMessage(incoming=True, func=lambda e: e.is_private)
         )
-        self.client.add_event_handler(
-            self.on_callback, events.CallbackQuery(func=lambda e: e.sender_id == CFG.admin_id)
-        )
+        self.client.add_event_handler(self.on_callback, events.CallbackQuery())
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
@@ -2339,7 +2621,11 @@ class App:
             except NotImplementedError:
                 pass
 
-        if not self.ig.ok:
+        for c in self.users.values():
+            self.start_poller(c)
+        admin = self.users[CFG.admin_id]
+        if not admin.ig.ok:
+            token = CUR.set(admin)
             try:
                 await self.client.send_message(
                     CFG.admin_id,
@@ -2348,18 +2634,25 @@ class App:
                 )
             except Exception as e:
                 log.warning("No pude enviar el menú: %s", e)
-        log.info("Bot listo. Esperando lives…")
+            finally:
+                CUR.reset(token)
+        log.info("Bot listo con %d persona(s). Esperando lives…", len(self.users))
 
-        await self.poll_loop()
+        while not self.stop_event.is_set() and time.time() - self.t0 < CFG.max_runtime:
+            await self.sleep(5)
 
         log.info("Cerrando turno: finalizando grabaciones…")
-        for rec in self.active.values():
+        for c in self.users.values():
+            if c.poller:
+                c.poller.cancel()
+        for rec in list(self.global_recs.values()):
             rec.request_stop()
-        tasks = [r.task for r in self.active.values() if r.task]
+        tasks = [r.task for r in self.global_recs.values() if r.task]
         if tasks:
             await asyncio.wait(tasks, timeout=900)
-        if self.ig.cl:
-            await asyncio.to_thread(self.ig.persist)
+        for c in self.users.values():
+            if c.ig.cl:
+                await asyncio.to_thread(c.ig.persist)
         await asyncio.to_thread(self.state.save)
         await self.client.disconnect()
 

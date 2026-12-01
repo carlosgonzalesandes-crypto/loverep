@@ -325,11 +325,18 @@ def segment_url(rep, number, time_):
 
 
 def http_get(session, url):
-    try:
-        r = session.get(url, timeout=20)
-        return r.status_code, r.content
-    except Exception:
-        return 0, b""
+    """GET con reintentos cortos ante errores de red o 5xx (evita perder segmentos = congelamientos)."""
+    code, data = 0, b""
+    for attempt in range(3):
+        try:
+            r = session.get(url, timeout=15)
+            code, data = r.status_code, r.content
+            if code == 200 or code < 500:
+                return code, data      # 200 o 4xx (p. ej. 404 = aún no existe): no insistir
+        except Exception:
+            code, data = 0, b""
+        time.sleep(0.4 * (attempt + 1))
+    return code, data
 
 
 def fetch_manifest(url):
@@ -978,6 +985,14 @@ class Recording:
         self.status_msg = None
         self.status_task = None
 
+    def quality_short(self):
+        """Solo la altura, por ejemplo '1080p' (sin bitrate ni listas de manifiestos)."""
+        m = re.match(r"(\d+)x(\d+)", self.quality or "")
+        if not m:
+            return ""
+        w, h = int(m.group(1)), int(m.group(2))
+        return f"{w}x{h} ({min(w, h)}p)"
+
     def reason(self):
         if self.fail_reason:
             return self.fail_reason
@@ -1135,14 +1150,6 @@ class Recording:
             if top["fp"]:
                 opts.update(top["fp"]["all"])
             self.qual_options = sorted(opts)
-        try:
-            if self.app.uid == CFG.admin_id:
-                await self.app.notify(
-                f"📋 Calidad del live de @{self.user}: elegí {self.quality or '?'}"
-                f"{' (con ffmpeg)' if self.force_ffmpeg else ''}\n" + "\n".join(report)
-                )
-        except Exception:
-            pass
         return url, mpd
 
     # ---- método principal: bajar los segmentos numerados (desde el inicio del live) ----
@@ -1228,18 +1235,29 @@ class Recording:
         fails, misses = {}, 0
         t_start = last_new = time.time()
         while True:
-            for num, t, d in cur:
-                if num in done or num < asm_next:
-                    continue
-                if await grab(num, t, d / ts):
-                    self.method = "segmentos"
-                    last_new = time.time()
-                else:
-                    fails[num] = fails.get(num, 0) + 1
-                    if fails[num] >= 6:
-                        done[num] = {"v": None, "a": None, "dur": 0, "size": 0}   # hueco irrecuperable
+            # segmentos que ya salieron de la ventana del manifiesto y no se bajaron: hueco irrecuperable
+            # (antes el armado quedaba trabado esperándolos y luego se perdía video)
+            if cur:
+                for num in range(asm_next, cur[0][0]):
+                    if num not in done:
+                        done[num] = {"v": None, "a": None, "dur": 0, "size": 0}
+            todo = [(num, t, d) for num, t, d in cur if num not in done and num >= asm_next]
+            for i in range(0, len(todo), 4):          # 4 segmentos a la vez: así nunca nos quedamos atrás
+                chunk = todo[i:i + 4]
+                res = await asyncio.gather(*[grab(n, t, d / ts) for n, t, d in chunk])
+                wait_more = False
+                for (n, t, d), ok in zip(chunk, res):
+                    if ok:
+                        self.method = "segmentos"
+                        last_new = time.time()
                     else:
-                        break
+                        fails[n] = fails.get(n, 0) + 1
+                        if fails[n] >= 8:
+                            done[n] = {"v": None, "a": None, "dur": 0, "size": 0}   # hueco irrecuperable
+                        else:
+                            wait_more = True
+                if wait_more:
+                    break
             self.rec_seconds = sum(x["dur"] for x in done.values()) + cum
             cum, asm_next = await self._assemble_ready(done, asm_next, cum, vinit, ainit if arep else None, False)
             if self.method != "segmentos" and time.time() - t_start > 40:
@@ -1249,7 +1267,7 @@ class Recording:
                 break
             if time.time() - last_new > 90:
                 break   # el live dejó de enviar video
-            await asyncio.sleep(2)
+            await asyncio.sleep(1)
             code, text = await asyncio.to_thread(fetch_manifest, url)
             if code != 200:
                 misses += 1
@@ -1436,7 +1454,7 @@ class Recording:
             caption = (
                 f"🔴 @{self.user}\n"
                 f"📅 {part_start.strftime('%Y-%m-%d · %H:%M')} ({CFG.tz.key})\n"
-                f"⏱ {fmt_dur(d)} · 📦 {fmt_size(os.path.getsize(p))} · 📺 {pw}x{ph}{extra}\n"
+                f"⏱ {fmt_dur(d)} · 📺 {pw}x{ph} ({min(pw, ph)}p){extra}\n"
                 f"#{tag_user} #{tag_date}"
             )
             self.uploading += 1
@@ -1682,18 +1700,9 @@ class App:
 
     def rec_status_text(self, rec):
         icon = "⏹" if rec.finished else "🔴"
-        lines = [f"{icon} @{rec.user}" + (" (terminó)" if rec.finished else " en vivo")]
-        lines.append(f"⏱ Grabado: {fmt_dur(rec.recorded_seconds())}")
-        at = rec.airtime()
-        if at:
-            lines.append(f"📺 El live lleva: {fmt_dur(at)}")
-        if rec.quality:
-            opts = ", ".join(rec.qual_options)
-            lines.append(f"🎞 Calidad: {rec.quality} (disponibles: {opts}; manifiestos probados: {rec.n_manifests})")
-        up = f" · 📤 subiendo {rec.uploading}" if rec.uploading else ""
-        lines.append(f"📦 Videos subidos a Telegram: {rec.sent}{up}")
-        lines.append(f"🔎 Detectado por: {rec.via or '?'} · método: {rec.method or 'iniciando…'}")
-        return "\n".join(lines)
+        head = f"{icon} @{rec.user}" + (" (terminó)" if rec.finished else " en vivo")
+        q = rec.quality_short()
+        return head + f" · ⏱ {fmt_dur(rec.recorded_seconds())}" + (f" · 📺 {q}" if q else "")
 
     async def _status_loop(self, rec):
         while not rec.finished:
@@ -2492,7 +2501,7 @@ class App:
                 self.cooldown[rec.id] = time.time() + 90
             if rec.sent:
                 for sub in rec.subscribers:
-                    await self.notify(f"✅ Live de @{rec.user} guardado en Telegram ({rec.sent} parte/s).", sub)
+                    await self.notify(f"✅ Live de @{rec.user} guardado ({rec.sent} video/s).", sub)
             else:
                 self.fail_count[rec.id] = self.fail_count.get(rec.id, 0) + 1
                 if rec.id not in self.fail_notified:
@@ -2550,8 +2559,15 @@ class App:
                 elif alive:
                     rec.missing = 0
                 continue
+            # Que no aparezca en la lista NO significa que terminó (las cuentas marcadas se revisan por
+            # tandas y Instagram a veces falla). Se confirma preguntando por ese live en concreto.
+            alive = await asyncio.to_thread(self.ig.broadcast_alive, bid)
+            if alive:
+                rec.missing = 0
+                continue
             rec.missing += 1
-            if rec.missing >= 3:
+            limit = 2 if alive is False else 8     # None = no pude saber: ser muy paciente
+            if rec.missing >= limit:
                 rec.request_stop()
 
     async def poll_user(self, ctx):

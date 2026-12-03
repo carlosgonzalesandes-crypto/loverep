@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -173,7 +174,7 @@ def load_config():
         tz=ZoneInfo(_env("TZ_NAME", "America/Lima")),     # tu zona horaria
         pick_batch=int(_env("PICK_BATCH", "10")),          # perfiles marcados revisados por ronda
         max_users=int(_env("MAX_USERS", "10")),             # personas (aparte de ti) que pueden usar el bot
-        max_recs=int(_env("MAX_RECORDINGS", "3")),          # lives grabándose a la vez
+        max_recs=int(_env("MAX_RECORDINGS", "5")),          # lives grabándose a la vez
         max_picks=int(_env("MAX_PICKS", "10")),             # cuentas marcadas por persona
         poll=int(_env("POLL_SECONDS", "45")),             # cada cuántos seg. busca lives nuevos
         max_runtime=int(_env("MAX_RUNTIME_MIN", "345")) * 60,  # turno de GitHub (máx 6h)
@@ -872,6 +873,17 @@ class Instagram:
         self.state.save()
         return len(names)
 
+    def fetch_following_full(self):
+        """Lista completa de seguidos: [{pk, user, name}], ordenada por nombre."""
+        users = self.cl.user_following(self.cl.user_id, use_cache=False)
+        rows = []
+        for pk, u in users.items():
+            un = (getattr(u, "username", None) or "").lower()
+            if un:
+                rows.append({"pk": str(pk), "user": un, "name": (getattr(u, "full_name", None) or "").strip()})
+        rows.sort(key=lambda r: (not r["name"], r["name"].lower(), r["user"]))
+        return rows
+
     def fetch_content(self, link, workdir):
         """Descarga historias, publicaciones, reels y álbumes. Devuelve [{path, type, user}]."""
         cl = self.cl
@@ -934,6 +946,32 @@ class Instagram:
         self.following = n
         self.following_time = time.time()
         return n
+
+
+def build_following_docx(rows, owner, path):
+    """Crea un Word con TODA la lista de seguidos (nombre primero, luego usuario)."""
+    from docx import Document
+    from docx.shared import Pt
+    doc = Document()
+    doc.add_heading("Cuentas que sigo en Instagram", 1)
+    doc.add_paragraph(f"@{owner} · {len(rows)} cuentas · {datetime.now(CFG.tz).strftime('%d/%m/%Y %H:%M')}")
+    t = doc.add_table(rows=1, cols=3)
+    t.style = "Table Grid"
+    for c, txt in zip(t.rows[0].cells, ("N.º", "Nombre", "Usuario")):
+        c.text = ""
+        run = c.paragraphs[0].add_run(txt)
+        run.bold = True
+    for i, r in enumerate(rows, 1):
+        cells = t.add_row().cells
+        cells[0].text = str(i)
+        cells[1].text = r["name"] or "—"
+        cells[2].text = "@" + r["user"]
+    for row in t.rows:
+        for c in row.cells:
+            for para in c.paragraphs:
+                for run in para.runs:
+                    run.font.size = Pt(10)
+    doc.save(path)
 
 
 # ============================================================================
@@ -1681,6 +1719,62 @@ class App:
             self.udata["following"] = n
             await asyncio.to_thread(self.state.save)
 
+    def apply_renames(self, ren, rows):
+        """Pasa marcadas, 'solo', biblioteca y registro de ids al usuario nuevo."""
+        d = self.udata
+        d["picks"] = list(dict.fromkeys(ren.get(u, u) for u in d.get("picks", [])))
+        d["only"] = list(dict.fromkeys(ren.get(u, u) for u in d.get("only", [])))
+        lib = d.setdefault("library", {})
+        pks = d.setdefault("pks", {})
+        for old, new in ren.items():
+            if old in lib:
+                lib[new] = lib.pop(old) + lib.get(new, [])
+            pk = pks.pop(old, None)
+            if pk:
+                pks[new] = pk
+        for r in rows:
+            pks[r["user"]] = r["pk"]
+        d["following_names"] = sorted(r["user"] for r in rows)
+
+    async def renames_text(self):
+        if not self.ig.ok:
+            return "❌ Primero inicia sesión en Instagram (🔑 Sesión IG)."
+        try:
+            rows = await asyncio.to_thread(self.ig.fetch_following_full)
+        except Exception as e:
+            return "❌ No pude leer la lista de cuentas que sigues: " + html.escape(str(e)[:200])
+        d = self.udata
+        by_pk = {r["pk"]: r for r in rows}
+        names_now = {r["user"] for r in rows}
+        ren = {}
+        for u, pk in list(d.get("pks", {}).items()):
+            r = by_pk.get(str(pk))
+            if r and u not in names_now and r["user"] != u:
+                ren[u] = r["user"]
+        known = set(ren) | names_now
+        lost = [u for u in d.get("picks", []) if u not in known]
+        self.apply_renames(ren, rows)
+        await asyncio.to_thread(self.state.save)
+        e = html.escape
+        lines = ["🔁 <b>Cambios de usuario</b>\n"]
+        if ren:
+            lines.append(f"Encontré <b>{len(ren)}</b> cuenta(s) que cambiaron su usuario "
+                         "(ya actualicé tus marcadas, el modo «solo» y la biblioteca):\n")
+            name_of = {r["user"]: r["name"] for r in rows}
+            for old, new in list(ren.items())[:30]:
+                nm = f" · {e(name_of[new])}" if name_of.get(new) else ""
+                lines.append(f"• @{e(old)} → @{e(new)}{nm}")
+            if len(ren) > 30:
+                lines.append(f"…y {len(ren) - 30} más.")
+        else:
+            lines.append("✅ Ninguna de las cuentas que ya tenía registradas cambió su usuario.")
+        if lost:
+            lines.append("\n⚠️ Marcadas que ya no aparecen entre las que sigues (dejaste de seguirlas, "
+                         "o cambiaron de usuario antes de que yo las registrara):")
+            lines += [f"• @{e(u)}" for u in lost[:20]]
+        lines.append(f"\n📌 Registré a tus {len(rows)} cuentas seguidas; así detectaré sus próximos cambios.")
+        return "\n".join(lines)
+
     def following_line(self):
         n = self.ig.following
         if n is None:
@@ -1898,6 +1992,8 @@ class App:
         "• <b>Por enlace o cuenta:</b> pega el enlace o @usuario de una cuenta y te pregunto qué hacer (grabar, ver sus videos guardados con fecha y hora, información). Un enlace de live lo graba; de historia, publicación o reel lo descarga.\n"
         "• Mientras graba verás un cronómetro que se actualiza solo, con el tiempo grabado y lo que lleva el live.\n"
         "• <b>Perfiles a grabar:</b> marca tus cuentas favoritas de la lista de las que sigues; el bot las revisa una por una, además de la detección general.\n"
+        "• <b>Cambios de usuario:</b> detecta cuentas que sigues y cambiaron su @usuario, y actualiza tus marcadas y biblioteca.\n"
+        "• <b>Lista de seguidos:</b> te envía un Word con todas las cuentas que sigues (nombre y usuario).\n"
         "• Los videos llegan a este chat. En 📚 Biblioteca los ves por cuenta, con fecha y hora.\n\n"
         "<b>Comandos:</b>\n"
         "/menu · /estado · /siguiendo · /diag · /probar · /grabar enlace\n"
@@ -1935,6 +2031,7 @@ class App:
             [B("🔗 Enlace o cuenta", b"grabar"), B("📚 Biblioteca", b"lib")],
             [B("📋 Perfiles a grabar", b"perfiles"), B("🔑 Sesión IG", b"sesion")],
             [B("🩺 Diagnóstico", b"diag"), B("🔬 Probar detección", b"probe")],
+            [B("🔁 Cambios de usuario", b"renames"), B("📄 Lista de seguidos", b"dlfollow")],
             [B("❓ Ayuda", b"ayuda")],
         ] + ([[B("👥 Usuarios", b"users")]] if self.uid == CFG.admin_id else [])
 
@@ -1973,6 +2070,12 @@ class App:
         if key == "estado":
             await self.refresh_following()
             return self.estado_text(), [[B("🔄 Actualizar", b"estado")], back]
+        if key == "renames":
+            try:
+                await event.edit("⏳ Revisando tus cuentas seguidas…", buttons=None)
+            except Exception:
+                pass
+            return await self.renames_text(), [[B("🔄 Revisar de nuevo", b"renames")], back]
         if key == "vivo":
             if not self.active:
                 return "⚪ <b>Nadie se está grabando ahora.</b>", [[B("🔄 Actualizar", b"vivo")], back]
@@ -2228,6 +2331,31 @@ class App:
                     rec.subscribers.discard(self.uid)
                     self.active.pop(rec.id, None)
             data = "vivo"
+        if data == "dlfollow":
+            if not self.ig.ok:
+                text, buttons = "❌ Primero inicia sesión en Instagram (🔑 Sesión IG).", [self._back()]
+            else:
+                try:
+                    await event.edit("⏳ Descargando tu lista completa de seguidos… (puede tardar un poco)", buttons=None)
+                except Exception:
+                    pass
+                try:
+                    rows = await asyncio.to_thread(self.ig.fetch_following_full)
+                    path = os.path.join(tempfile.mkdtemp(), f"seguidos_{datetime.now(CFG.tz):%Y-%m-%d}.docx")
+                    await asyncio.to_thread(build_following_docx, rows, str(self.ig.user or ""), path)
+                    await self.client.send_file(self.uid, path, force_document=True,
+                                                caption=f"📄 Lista de las {len(rows)} cuentas que sigues (nombre y usuario).")
+                    self.udata["pks"].update({r["user"]: r["pk"] for r in rows})
+                    self.udata["following_names"] = sorted(r["user"] for r in rows)
+                    await asyncio.to_thread(self.state.save)
+                    text, buttons = await self.screen("menu", event)
+                except Exception as ex:
+                    text, buttons = "❌ No pude crear la lista: " + html.escape(str(ex)[:200]), [self._back()]
+            try:
+                await event.edit(text, buttons=buttons)
+            except Exception:
+                pass
+            return
         text, buttons = await self.screen(data, event)
         try:
             await event.edit(text, buttons=buttons)

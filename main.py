@@ -622,6 +622,8 @@ class Instagram:
         found = {}
         info = {"time": time.time(), "endpoints": {}, "total": 0, "unparsed": [], "picks": []}
         tray_ok = False
+        info["tray_status"] = "error"
+        info["tray_items"] = 0
         try:
             res, used = self._get_tray()
             if isinstance(res, dict):
@@ -638,6 +640,8 @@ class Instagram:
                         n_ok += 1
                     else:
                         info["unparsed"].append(self._describe(b))
+                info["tray_items"] = len(res.get("tray") or [])
+                info["tray_status"] = "ok" if info["tray_items"] else "vacia"
                 keys = ",".join(sorted(res.keys())[:6])
                 info["endpoints"]["bandeja"] = f"ok ({used}) | lives={len(raw)} validos={n_ok} | tray={len(res.get('tray') or [])} | claves: {keys}"
             else:
@@ -647,6 +651,7 @@ class Instagram:
             if any(k in msg for k in ("login_required", "checkpoint", "challenge_required")):
                 raise
             info["endpoints"]["bandeja"] = "error: " + str(e)[:150]
+            info["tray_error"] = str(e)[:200]
 
         # Perfiles marcados: se revisan uno por uno (más rápido y seguro), en rotación
         picks = list(self.state.data.get("picks", []))
@@ -1719,6 +1724,33 @@ class App:
             self.udata["following"] = n
             await asyncio.to_thread(self.state.save)
 
+    VIA_LABEL = {
+        "bandeja": "📡 bandeja de lives de Instagram",
+        "perfil": "👤 revisión del perfil marcado",
+    }
+
+    def detecciones_text(self):
+        e = html.escape
+        lst = [d for d in self.udata.get("detections", []) if d.get("via") in ("bandeja", "perfil")]
+        if not lst:
+            return ("🔎 <b>Cómo detecto los lives</b>\n\nTodavía no he detectado ningún live. "
+                    "Cuando grabe el primero, aparecerá aquí por cuál vía lo encontré.")
+        lines = ["🔎 <b>Cómo detecto los lives</b> (últimos primero)\n"]
+        for d in reversed(lst[-25:]):
+            try:
+                when = datetime.fromisoformat(d["when"]).strftime("%d/%m %H:%M")
+            except Exception:
+                when = "?"
+            lines.append(f"• @{e(d['user'])} · {when} · {self.VIA_LABEL.get(d['via'], d['via'])}")
+        counts = {}
+        for d in lst:
+            counts[d["via"]] = counts.get(d["via"], 0) + 1
+        lines.append("\n<b>Resumen</b> (últimos " + str(len(lst)) + "):")
+        for v, n in sorted(counts.items(), key=lambda x: -x[1]):
+            lines.append(f"• {self.VIA_LABEL.get(v, v)}: {n}")
+        lines.append("\nℹ️ Por <b>notificación</b> todavía no detecto: esa vía aún no está activada en el bot.")
+        return "\n".join(lines)
+
     def apply_renames(self, ren, rows):
         """Pasa marcadas, 'solo', biblioteca y registro de ids al usuario nuevo."""
         d = self.udata
@@ -2032,6 +2064,7 @@ class App:
             [B("📋 Perfiles a grabar", b"perfiles"), B("🔑 Sesión IG", b"sesion")],
             [B("🩺 Diagnóstico", b"diag"), B("🔬 Probar detección", b"probe")],
             [B("🔁 Cambios de usuario", b"renames"), B("📄 Lista de seguidos", b"dlfollow")],
+            [B("🔎 Cómo detecta los lives", b"detecciones")],
             [B("❓ Ayuda", b"ayuda")],
         ] + ([[B("👥 Usuarios", b"users")]] if self.uid == CFG.admin_id else [])
 
@@ -2070,6 +2103,8 @@ class App:
         if key == "estado":
             await self.refresh_following()
             return self.estado_text(), [[B("🔄 Actualizar", b"estado")], back]
+        if key == "detecciones":
+            return self.detecciones_text(), [[B("🔄 Actualizar", b"detecciones")], back]
         if key == "renames":
             try:
                 await event.edit("⏳ Revisando tus cuentas seguidas…", buttons=None)
@@ -2596,7 +2631,20 @@ class App:
         except asyncio.TimeoutError:
             pass
 
+    def log_detection(self, rec):
+        """Guarda cómo se detectó este live (para la lista «Cómo detecta»)."""
+        try:
+            if rec.via not in ("bandeja", "perfil"):
+                return   # solo interesan los lives de las cuentas que sigues, no los manuales
+            lst = self.udata.setdefault("detections", [])
+            lst.append({"user": rec.user, "via": rec.via or "?",
+                        "when": datetime.now(CFG.tz).isoformat(timespec="seconds")})
+            del lst[:-80]
+        except Exception as e:
+            log.warning("No pude registrar la detección: %s", e)
+
     async def _run_rec(self, rec):
+        self.log_detection(rec)
         try:
             rec.status_msg = await self.client.send_message(
                 self.uid, self.rec_status_text(rec), parse_mode=None
@@ -2701,6 +2749,8 @@ class App:
     async def poll_user(self, ctx):
         CUR.set(ctx)
         errors = 0
+        tray_bad = 0
+        tray_alerted = False
         last_save = time.time()
         last_follow = 0.0
         while not self.stop_event.is_set() and time.time() - self.t0 < CFG.max_runtime:
@@ -2713,6 +2763,22 @@ class App:
                 errors = 0
                 log.info("Consulta IG: %d live(s) detectado(s) | %s", len(lives), (self.ig.last_info or {}).get("endpoints"))
                 await self.handle_lives(lives)
+                li = self.ig.last_info or {}
+                if li.get("tray_status") == "ok":
+                    tray_bad = 0
+                    tray_alerted = False
+                else:
+                    tray_bad += 1
+                    if tray_bad >= 4 and not tray_alerted:
+                        tray_alerted = True
+                        why = li.get("tray_error") or "Instagram devolvió la bandeja de historias vacía (0 cuentas)"
+                        await self.notify(
+                            "⚠️ Instagram no me está entregando la lista de lives, por eso no detecto ninguno.\n"
+                            f"Motivo: {why}\n\n"
+                            "Casi siempre es porque Instagram rechaza la IP del servidor o la sesión. "
+                            "Prueba reconectando con /sessionid (cookie copiada desde tu navegador) y "
+                            "revisa que IG_PROXY esté vacío si ya no usas proxy."
+                        )
                 for u in (self.ig.last_info or {}).get("unparsed", []):
                     key = u.split(":")[0]
                     if key not in self.unparsed_seen:

@@ -4,3 +4,4 @@ cryptography>=42
 instagrapi>=2.1.2
 tzdata
 python-docx>=1.1
+yt-dlp

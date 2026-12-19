@@ -920,6 +920,85 @@ class Instagram:
                             "user": link["user"]})
         return out
 
+    # ---------- descarga SIN cuenta (publicaciones y reels públicos) ----------
+    def fetch_public(self, link, workdir):
+        """Descarga una publicación/reel público sin iniciar sesión. Devuelve [{path, type, user}]."""
+        wd = Path(workdir)
+        wd.mkdir(parents=True, exist_ok=True)
+        if link["kind"] == "post":
+            try:
+                out = self._public_instagrapi(link, wd)
+                if out:
+                    return out
+            except Exception as e:
+                log.info("Descarga pública (instagrapi) falló: %s", str(e)[:150])
+        try:
+            out = self._public_ytdlp(link, wd)
+            if out:
+                return out
+        except Exception as e:
+            log.info("Descarga pública (yt-dlp) falló: %s", str(e)[:150])
+        if link["kind"] in ("story", "stories_user"):
+            raise RuntimeError("Intenté bajar la historia sin cuenta y Instagram no lo permitió "
+                               "(casi siempre exige iniciar sesión para ver historias, y si la cuenta es privada no se puede).")
+        raise RuntimeError("Instagram no dejó descargar este enlace sin iniciar sesión. "
+                           "Puede ser una cuenta privada o que Instagram esté pidiendo sesión.")
+
+    def _public_instagrapi(self, link, wd):
+        cl = self._new_client()
+        pk = cl.media_pk_from_url(link["url"])
+        info = None
+        for fn in (cl.media_info_gql, cl.media_info_a1):
+            try:
+                info = fn(pk)
+                break
+            except Exception:
+                continue
+        if info is None:
+            raise RuntimeError("sin datos públicos")
+        user = info.user.username
+        out = []
+
+        def grab(media_type, video_url, thumb_url, tipo):
+            if media_type == 2 and video_url:
+                path = cl.video_download_by_url(str(video_url), folder=wd)
+                out.append({"path": str(path), "type": tipo, "user": user})
+            elif thumb_url:
+                path = cl.photo_download_by_url(str(thumb_url), folder=wd)
+                out.append({"path": str(path), "type": tipo, "user": user})
+
+        if info.media_type == 8:
+            for r in info.resources:
+                grab(r.media_type, r.video_url, r.thumbnail_url, "álbum")
+        else:
+            tipo = "foto" if info.media_type == 1 else ("reel" if "reel" in link["url"] else "video")
+            grab(info.media_type, info.video_url, info.thumbnail_url, tipo)
+        return out
+
+    def _public_ytdlp(self, link, wd):
+        import yt_dlp
+        opts = {"outtmpl": str(wd / "%(id)s_%(autonumber)s.%(ext)s"), "quiet": True,
+                "no_warnings": True, "socket_timeout": 20, "retries": 2}
+        if CFG.ig_proxy:
+            opts["proxy"] = CFG.ig_proxy
+        with yt_dlp.YoutubeDL(opts) as y:
+            info = y.extract_info(link["url"], download=True)
+        user = (info.get("uploader") or info.get("channel") or info.get("uploader_id") or "instagram")
+        user = str(user).lstrip("@")
+        files = sorted(p for p in wd.iterdir() if p.is_file())
+        out = []
+        for p in files:
+            ext = p.suffix.lower()
+            es_story = link["kind"] in ("story", "stories_user")
+            if ext in (".mp4", ".mov", ".mkv", ".webm"):
+                tipo = "historia" if es_story else ("álbum" if len(files) > 1 else ("reel" if "reel" in link["url"] else "video"))
+            elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+                tipo = "historia" if es_story else ("álbum" if len(files) > 1 else "foto")
+            else:
+                continue
+            out.append({"path": str(p), "type": tipo, "user": user})
+        return out
+
     def account_details(self, username):
         """Datos públicos de una cuenta: seguidores, publicaciones, etc."""
         u = self.cl.user_info_by_username_v1(username)
@@ -1890,11 +1969,12 @@ class App:
                     os.remove(p)
         return sent, msgs
 
-    async def download_link(self, link):
+    async def download_link(self, link, anonymous=False):
         """Descarga historias, publicaciones o reels y los manda a este chat. Devuelve el texto de respuesta."""
         workdir = os.path.join(CFG.rec_dir, "_descargas", datetime.now().strftime("%H%M%S%f"))
         try:
-            files = await asyncio.to_thread(self.ig.fetch_content, link, workdir)
+            fn = self.ig.fetch_public if anonymous else self.ig.fetch_content
+            files = await asyncio.to_thread(fn, link, workdir)
         except Exception as e:
             shutil.rmtree(workdir, ignore_errors=True)
             return "❌ No pude descargar: " + html.escape(str(e)[:200])
@@ -1916,7 +1996,9 @@ class App:
         if kind == "none":
             return "❌ No entendí el enlace. Envía un enlace de Instagram (cuenta, live, historia, publicación o reel).", None
         if not self.ig.ok:
-            return "❌ Primero inicia sesión en Instagram (menú → 🔑 Sesión IG).", None
+            if kind in ("post", "story", "stories_user"):
+                return await self.download_link(link, anonymous=True), None   # sin pedir cuenta
+            return "❌ Los perfiles y destacados necesitan iniciar sesión en Instagram (menú → 🔑 Sesión IG).", None
         if kind == "highlight":
             return "ℹ️ Los destacados todavía no los descargo. Pega el enlace de una historia o una publicación.", None
         if kind == "profile" and link["user"]:

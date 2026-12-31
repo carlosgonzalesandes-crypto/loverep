@@ -1,0 +1,140 @@
+name: Limpiar historial de recorder
+
+# Al subir este archivo a la rama predeterminada se eliminan las ejecuciones
+# de recorder que ya habían terminado antes de instalar la limpieza.
+# Después, en hora de Perú, el día 4 se limpian los días 1 y 2,
+# el día 6 se limpian los días 3 y 4, y así sucesivamente.
+"on":
+  push:
+    paths:
+      - '.github/workflows/limpiar-recorder.yml'
+  schedule:
+    - cron: '23 5 * * *'  # 00:23 en Perú. Se comprueba a diario qué bloque venció.
+  workflow_dispatch:
+    inputs:
+      simular:
+        description: 'Solo mostrar las ejecuciones que se borrarían en esta prueba manual'
+        default: true
+        type: boolean
+        required: true
+
+permissions:
+  actions: write
+
+concurrency:
+  group: limpiar-historial-recorder
+  cancel-in-progress: false
+
+jobs:
+  limpiar:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SIMULAR: ${{ github.event_name == 'workflow_dispatch' && inputs.simular }}
+    steps:
+      - name: Limpiar solo ejecuciones finalizadas de recorder
+        shell: python
+        run: |
+          import json
+          import os
+          import time
+          from datetime import datetime, timedelta
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          from zoneinfo import ZoneInfo
+
+          peru = ZoneInfo("America/Lima")
+          preview = os.environ["SIMULAR"].lower() != "false"
+          root = os.environ["GITHUB_API_URL"] + "/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "User-Agent": "limpiar-historial-recorder",
+          }
+
+          def request(path, method="GET"):
+              req = Request(root + path, headers=headers, method=method)
+              with urlopen(req, timeout=30) as res:
+                  if method == "DELETE":
+                      if res.status != 204:
+                          raise RuntimeError("GitHub no confirmó el borrado.")
+                      return
+                  return json.load(res)
+
+          def local_time(stamp):
+              return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(peru)
+
+          def cutoff(installed, today):
+              # La fecha de creación de este workflow no cambia en cada ejecución.
+              # Antes del día 4 solo se limpia el historial anterior a su instalación.
+              days = (today - installed.date()).days
+              if days < 3:
+                  return installed
+              boundary = installed.date() + timedelta(days=2*((days-1)//2))
+              return datetime.combine(boundary, datetime.min.time(), tzinfo=peru)
+
+          workflows = []
+          page = 1
+          while True:
+              items = request(f"/workflows?per_page=100&page={page}")["workflows"]
+              workflows.extend(items)
+              if len(items) < 100:
+                  break
+              page += 1
+
+          own = [w for w in workflows if w["path"] == ".github/workflows/limpiar-recorder.yml"
+                 and w["state"] == "active"]
+          matches = [w for w in workflows if w["name"] == "recorder" and w["state"] == "active"]
+          if len(own) != 1 or len(matches) != 1 or own[0]["id"] == matches[0]["id"]:
+              raise SystemExit("No se identificó un único workflow activo llamado recorder. No se borró nada.")
+          target = matches[0]["id"]
+          installed = local_time(own[0]["created_at"])
+          boundary = cutoff(installed, datetime.now(peru).date())
+          current_run = int(os.environ["GITHUB_RUN_ID"])
+
+          def eligible(run):
+              return (run["workflow_id"] == target and run["name"] == "recorder"
+                      and run["id"] != current_run and run["status"] == "completed"
+                      and run.get("updated_at") and local_time(run["updated_at"]) < boundary)
+
+          def get_page(n):
+              return request(f"/workflows/{target}/runs?per_page=100&page={n}")
+
+          # Se empieza en la última página, para no saltar entradas al eliminarlas.
+          # Incluye terminadas con éxito, canceladas y fallidas. Nunca se cancela un trabajo.
+          first = get_page(1)
+          pages = max(1, (first["total_count"] + 99) // 100)
+          deleted, selected, skipped = 0, 0, 0
+          limit = 800
+          seen = set()
+          try:
+              for page in range(pages, 0, -1):
+                  data = first if pages == 1 else get_page(page)
+                  for run in reversed(data["workflow_runs"]):
+                      if run["id"] in seen or not eligible(run):
+                          continue
+                      seen.add(run["id"])
+                      selected += 1
+                      if preview:
+                          print("Simulación. Ejecución #" + str(run["run_number"]))
+                          continue
+                      if selected > limit:
+                          break
+                      try:
+                          request(f"/runs/{run['id']}", "DELETE")
+                          deleted += 1
+                      except HTTPError as error:
+                          if error.code not in (404, 409):
+                              raise
+                          skipped += 1
+                      time.sleep(1.1)
+                  if not preview and selected > limit:
+                      print("Quedan ejecuciones para la siguiente revisión.")
+                      break
+          finally:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as log:
+                  print("## Simulación" if preview else "## Historial de recorder", file=log)
+                  print(f"\nSolo se incluyen ejecuciones terminadas antes del {boundary:%d/%m/%Y a las %H:%M:%S} en Perú.", file=log)
+                  print(f"\nSeleccionadas {selected} · Eliminadas {deleted} · Omitidas por cambios {skipped}", file=log)

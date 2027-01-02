@@ -263,7 +263,8 @@ def parse_mpd(xml_text, mpd_url):
         if _tag(el) == "BaseURL" and (el.text or "").strip():
             base = urljoin(mpd_url, el.text.strip())
             break
-    info = {"dynamic": root.get("type") == "dynamic", "video": [], "audio": []}
+    info = {"dynamic": root.get("type") == "dynamic", "static": root.get("type") == "static",
+            "video": [], "audio": []}
     for aset in root.iter():
         if _tag(aset) != "AdaptationSet":
             continue
@@ -275,9 +276,7 @@ def parse_mpd(xml_text, mpd_url):
             kind = (a_kind or (rep.get("mimeType") or "").split("/")[0]).lower()
             if kind not in ("video", "audio"):
                 continue
-            tpl = next((c for c in rep if _tag(c) == "SegmentTemplate"), None)
-            if tpl is None:
-                tpl = a_tpl
+            tpl = next((c for c in rep if _tag(c) == "SegmentTemplate"), None) or a_tpl
             if tpl is None or not tpl.get("media"):
                 continue
             r = {
@@ -311,18 +310,12 @@ def list_segments(rep):
     out = []
     num = rep["start"]
     t = None
-    for i, (st, d, rr) in enumerate(rep["timeline"]):
-        if d <= 0:
-            continue
+    for st, d, rr in rep["timeline"]:
         if st is not None:
             t = st
         elif t is None:
             t = 0
-        if rr < 0:
-            following = rep["timeline"][i+1:i+2]
-            end = following[0][0] if following else None
-            rr = max(0, math.ceil((end - t) / d) - 1) if end is not None else 0
-        for _ in range(min(rr + 1, 50000)):
+        for _ in range(rr + 1):
             out.append((num, t, d))
             num += 1
             t += d
@@ -333,49 +326,54 @@ def segment_url(rep, number, time_):
     return urljoin(rep["base"], _fill_template(rep["media"], rep, number, time_))
 
 
-class DashIO:
-    """Límite compartido para los diez directos. El historial tiene menos cupos."""
-    def __init__(self):
-        self.slots = asyncio.Semaphore(12)
-        self.history = asyncio.Semaphore(3)
-        self.until = 0.0
-        self.local = threading.local()
-
-    def paused(self):
-        return time.monotonic() < self.until
-
-    def _read(self, url):
-        # Una sesión por hilo para reutilizar conexiones sin compartir cookies.
-        if not hasattr(self.local, "client"):
-            self.local.client = requests.Session()
-            self.local.client.headers["User-Agent"] = "Mozilla/5.0"
-        client = self.local.client
-        client.cookies.clear()
+def http_get(session, url):
+    """GET con reintentos cortos ante errores de red o 5xx (evita perder segmentos = congelamientos)."""
+    code, data = 0, b""
+    for attempt in range(3):
         try:
-            with client.get(url, timeout=(5, 12)) as r:
-                value = r.headers.get("Retry-After", "")
-                delay = int(value) if value.isdigit() else 60
-                return r.status_code, r.content if r.status_code == 200 else b"", delay
-        except requests.RequestException:
-            return 0, b"", 0
+            r = session.get(url, timeout=15)
+            code, data = r.status_code, r.content
+            if code == 200 or code < 500:
+                return code, data      # 200 o 4xx (p. ej. 404 = aún no existe): no insistir
+        except Exception:
+            code, data = 0, b""
+        time.sleep(0.4 * (attempt + 1))
+    return code, data
 
-    async def get(self, url):
-        async with self.slots:
-            if self.paused():
-                return 429, b""
-            code, data, delay = await asyncio.to_thread(self._read, url)
-            if code == 429:
-                self.until = max(self.until, time.monotonic() + max(5, delay))
-            return code, data
 
-    async def manifest(self, url):
-        code, data = await self.get(url)
-        return code, data.decode("utf-8-sig", errors="replace")
+def fetch_manifest(url):
+    """Descarga el manifiesto (.mpd) del live. Devuelve (código HTTP, texto)."""
+    import requests
+    try:
+        r = requests.get(url, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        return r.status_code, r.text
+    except Exception as e:
+        return 0, f"error: {e}"
 
 
 def mask_urls(text):
     """Oculta las firmas de las direcciones para poder compartir el manifiesto."""
     return re.sub(r"\?[^\"'<>\s]+", "?…", text)
+
+
+async def probe_manifest(url):
+    """Lo que ffprobe ve en un manifiesto: mejor video y lista de resoluciones."""
+    rc, out, _ = await run_cmd("ffprobe", "-v", "error", "-show_streams", "-of", "json", url, timeout=60)
+    if rc != 0:
+        return None
+    try:
+        vids = [s for s in json.loads(out)["streams"] if s.get("codec_type") == "video"]
+    except Exception:
+        return None
+    if not vids:
+        return None
+    best = max(vids, key=lambda s: (int(s.get("width") or 0) * int(s.get("height") or 0),
+                                    int(s.get("bit_rate") or 0)))
+    return {
+        "w": int(best.get("width") or 0), "h": int(best.get("height") or 0),
+        "bw": int(best.get("bit_rate") or 0),
+        "all": sorted({f"{s.get('width')}x{s.get('height')}" for s in vids}),
+    }
 
 
 async def pick_best_streams(url):
@@ -1109,11 +1107,10 @@ class Recording:
         self.live_start = None
         self.rec_seconds = 0.0
         self._upl_tasks = []
-        self._keep = False
+        self._keep = self._partial = False
+        self._stop_reason = ""
         self._gaps = self._silent = 0
         self._join_task = None
-        self._partial = False
-        self._source_denied = False
         self.finished = False
         self.uploading = 0
         self.status_msg = None
@@ -1190,7 +1187,7 @@ class Recording:
     async def run(self):
         os.makedirs(self.dir, exist_ok=True)
         url = self.b["url"]
-        status, mpd = self.b.pop("_initial_mpd", None) or await self.app.dash_io.manifest(url)
+        status, mpd = self.b.pop("_initial_mpd", None) or await asyncio.to_thread(fetch_manifest, url)
         self.mpd_head = mask_urls(mpd[:1800])
         if status != 200:
             self.fail_reason = f"el manifiesto del live respondió {status}"
@@ -1201,6 +1198,9 @@ class Recording:
             shutil.rmtree(self.dir, ignore_errors=True)
             return
         url, mpd = await self._pick_best_manifest(url, mpd)
+        log.info("INICIO CAPTURA @%s | fuente=%s | prioridad=%s | corte=%ss | máximo=%s MB",
+                 self.user, self.manifest_choice, "FFmpeg" if self.force_ffmpeg else "DASH",
+                 CFG.segment, CFG.part_max_bytes // 1_000_000)
         order = ["ffmpeg", "dash"] if self.force_ffmpeg else ["dash", "ffmpeg"]
         for m in order:
             if self.stop_flag:
@@ -1215,8 +1215,10 @@ class Recording:
                     recorded = bool(self.sent or self.part or self.dropped)
             except Exception as e:
                 self.dash_note = f"error ({m}): {str(e)[:200]}"
+                self._partial = True
+                self._stop_reason = f"falló {m} ({type(e).__name__})"
                 log.exception("Fallo la grabación (%s) de @%s", m, self.user)
-            if recorded or self.part or self._keep or self._source_denied or self.app.dash_io.paused():
+            if recorded or self.part or self._keep or self.app.dash_pause > time.monotonic():
                 break
         if self._upl_tasks:
             results = await asyncio.gather(*self._upl_tasks, return_exceptions=True)
@@ -1230,360 +1232,319 @@ class Recording:
             log.warning("Se conservan los archivos locales de @%s en %s", self.user, self.dir)
 
     async def _pick_best_manifest(self, url, mpd):
-        """Compara los manifiestos conocidos sin abrir cada video con ffprobe."""
-        best, options, seen = None, set(), set()
-        candidates = [url, self.b.get("abr")]
-        for stage in range(2):
-            for u in candidates:
-                if not u or u in seen or self.stop_flag:
-                    continue
-                seen.add(u)
-                code, text = (200, mpd) if u == url else await self.app.dash_io.manifest(u)
-                if code != 200:
-                    continue
-                try:
-                    info = parse_mpd(text, u)
-                    if not info["dynamic"]:
-                        continue
-                    for rep in info["video"]:
-                        if not rep["init"] or not list_segments(rep):
-                            continue
-                        w, h, bw = rep["w"], rep["h"], rep["bw"]
-                        options.add(f"{w}x{h}")
-                        score = (w*h, bw, bool(info["audio"]))
-                        if best is None or score > best[0]:
-                            best = score, u, text, f"{w}x{h} · {bw / 1e6:.1f} Mbps"
-                except (ValueError, ET.ParseError):
-                    continue
-            if best or stage or not getattr(self.app, "ig", None) or self.app.dash_io.paused():
-                break
+        """Prueba todos los manifiestos del live (con mi lector y con ffprobe) y usa el de mejor calidad."""
+        def parse_best(text, u):
             try:
-                candidates = await asyncio.to_thread(self.app.ig.broadcast_urls, self.id)
+                reps = parse_mpd(text, u)["video"]
             except Exception:
-                break
-        self.n_manifests = len(seen)
-        self.qual_options = sorted(options)
-        if best:
-            _, u, text, self.quality = best
-            self.manifest_choice = "principal" if u == url else "otro"
-            return u, text
-        self.force_ffmpeg = True
+                return None, []
+            if not reps:
+                return None, []
+            return max(reps, key=lambda r: (r["w"] * r["h"], r["bw"])), reps
+
+        def sc(w, h, bw):
+            return (w * h, bw)
+
+        urls = [url, self.b.get("abr")]
+        ig = getattr(self.app, "ig", None)
+        if ig is not None:
+            try:
+                urls += await asyncio.to_thread(ig.broadcast_urls, self.id)
+            except Exception as e:
+                log.warning("No pude pedir la ficha completa del live: %s", e)
+
+        cands, report, seen = [], [], set()
+        for i, u in enumerate(urls):
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            if u == url:
+                st, text = 200, mpd
+            else:
+                st, text = await asyncio.to_thread(fetch_manifest, u)
+            name = f"manifiesto {len(cands) + 1}"
+            if st != 200 or 'type="static"' in text:
+                report.append(f"{name}: no disponible (HTTP {st})")
+                continue
+            pb, reps = parse_best(text, u)
+            fp = await probe_manifest(u)
+            p_sc = sc(pb["w"], pb["h"], pb["bw"]) if pb else (0, 0)
+            f_sc = sc(fp["w"], fp["h"], fp["bw"]) if fp else (0, 0)
+            line = f"{name}: lector={'%dx%d' % (pb['w'], pb['h']) if pb else 'no pudo leerlo'}"
+            line += f" | ffprobe={', '.join(fp['all']) if fp else 'no pudo leerlo'}"
+            if not pb:
+                line += "\n   inicio: " + mask_urls(text[:500]).replace("\n", " ")
+            report.append(line)
+            cands.append({"url": u, "mpd": text, "pb": pb, "reps": reps, "fp": fp,
+                          "score": max(p_sc, f_sc), "ffmpeg_better": f_sc > p_sc})
+        if cands:
+            top = max(cands, key=lambda c: c["score"])
+            self.n_manifests = len(cands)
+            if top["url"] != url:
+                self.manifest_choice = "otro"
+            url, mpd = top["url"], top["mpd"]
+            self.force_ffmpeg = top["ffmpeg_better"]
+            src = top["fp"] if (top["ffmpeg_better"] and top["fp"]) else (top["pb"] or top["fp"])
+            if src:
+                self.quality = f"{src['w']}x{src['h']} · {src['bw'] / 1e6:.1f} Mbps"
+            opts = set()
+            for r in top["reps"]:
+                opts.add(f"{r['w']}x{r['h']}")
+            if top["fp"]:
+                opts.update(top["fp"]["all"])
+            self.qual_options = sorted(opts)
         return url, mpd
 
+    # ---- método principal: bajar los segmentos numerados (desde el inicio del live) ----
     async def _run_dash(self, url, mpd_text):
         info = parse_mpd(mpd_text, url)
-        videos = [r for r in info["video"] if r["init"] and list_segments(r)]
-        if not videos:
-            self.dash_note = "no hay segmentos DASH numerados disponibles"
+        if not info["video"]:
+            self.dash_note = "el manifiesto no trae video con segmentos"
             return False
-        vr = max(videos, key=lambda r: (r["w"]*r["h"], r["bw"]))
-        ar = max(info["audio"], key=lambda r: r["bw"], default=None)
-        io = self.app.dash_io
-        folder = Path(self.dir) / "seg"
-        folder.mkdir(parents=True, exist_ok=True)
-        vinit, ainit = folder / "v_init", folder / "a_init"
-
-        async def header(rep, path):
-            if not rep or not rep["init"]:
-                return False
-            for attempt in range(2):
-                code, data = await io.get(rep["init"])
-                if code == 200 and data and b"moov" in data:
-                    path.write_bytes(data)
-                    return True
-                if code in (401, 403):
-                    if path == vinit:
-                        self._source_denied = True
-                    break
-                if code in (404, 410, 429):
-                    break
-                if not attempt:
-                    await asyncio.sleep(1)
+        vrep = max(info["video"], key=lambda r: (r["w"] * r["h"], r["bw"]))
+        arep = max(info["audio"], key=lambda r: r["bw"]) if info["audio"] else None
+        vsegs = list_segments(vrep)
+        if not vsegs:
+            self.dash_note = "no pude leer la lista de segmentos del manifiesto"
             return False
-
-        if not await header(vr, vinit):
-            self.dash_note = "no se obtuvo el encabezado de video"
-            return False
-        if ar and not await header(ar, ainit):
-            self._partial = True
-            ar = None
-        if not ar:
-            ainit = None
-
-        initial = list_segments(vr)
-        first = initial[0][0]
-        initial_scale = vr["timescale"]
-        typical = initial[-1][2] / vr["timescale"]
-        numbered = "$Number" in vr["media"] and "$Time" not in vr["media"]
-        audio_numbered = ar and "$Number" in ar["media"] and "$Time" not in ar["media"]
-        done, pending = {}, {}
-        prev = first - 1
-        last_new = time.monotonic()
-        duration = total_bytes = elapsed = 0
-        next_space_check, size_limit = 0.0, CFG.part_max_bytes
-        self.rec_seconds = 0
-        published = float(self.published or 0)
-        self.live_start = datetime.fromtimestamp(published, CFG.tz) if published else self.start
-
-        def item(n, t, dur, at=None):
-            return dict(n=n, dur=dur, start=t/vr["timescale"] if t is not None else None,
-                        vu=segment_url(vr, n, t), au=segment_url(ar, n, at)
-                        if ar and (audio_numbered or at is not None) else None,
-                        v=None, a=None, size=0, tries=0, due=0)
-
-        def accept(x):
-            nonlocal duration, total_bytes
-            if not x["v"]:
-                self._gaps += 1
-                return
-            if ar and not x["a"]:
+        ts = vrep["timescale"] or 1
+        sess = requests.Session()
+        sess.headers["User-Agent"] = "Mozilla/5.0"
+        segdir = os.path.join(self.dir, "seg")
+        os.makedirs(segdir, exist_ok=True)
+        last_code = {"v": None}
+        held = {}  # Si falta el audio, se conserva el video ya descargado.
+        def finish(num):
+            x = held.pop(num, None)
+            if x:
+                done[num] = x
                 self._silent += 1
-            done[x["n"]] = x
-            duration += x["dur"]
-            total_bytes += x["size"]
-            self.rec_seconds += x["dur"]
+            else:
+                done[num] = {"v": None, "a": None, "dur": 0, "size": 0}
+                self._gaps += 1
+            self._partial = True
+
+        async def dl(u, path):
+            async with self.app.segment_sem:
+                if self.app.dash_pause > time.monotonic():
+                    return False
+                code, data = await asyncio.to_thread(http_get, sess, u)
+                if code == 429:
+                    self.app.dash_pause = time.monotonic() + 60
+            last_code["v"] = code
+            if code == 200 and data:
+                with open(path, "wb") as f:
+                    f.write(data)
+                return len(data)
+            return False
+
+        vinit = os.path.join(segdir, "v_init")
+        ainit = os.path.join(segdir, "a_init")
+        if not (vrep["init"] and await dl(vrep["init"], vinit)):
+            sess.close()
+            self.dash_note = f"no pude bajar el encabezado del video (HTTP {last_code['v']})"
+            return False
+        if arep and not (arep["init"] and await dl(arep["init"], ainit)):
+            self._partial = True
+            arep = None   # sin audio
+        a_map = {n: t for n, t, _ in list_segments(arep)} if arep else {}
+
+        done = {}   # número -> {"v": ruta, "a": ruta|None, "dur": segundos}
+
+        async def grab(num, t, dur):
+            vp = os.path.join(segdir, f"v_{num:09d}")
+            if num in held:
+                vsz = held[num]["size"]
+            else:
+                vsz = await dl(segment_url(vrep, num, t), vp)
+                if not vsz:
+                    return False
+            ap, asz = None, 0
+            if arep:
+                ap = os.path.join(segdir, f"a_{num:09d}")
+                asz = await dl(segment_url(arep, num, a_map.get(num)), ap)
+                if not asz:
+                    held[num] = {"v": vp, "a": None, "dur": dur, "size": vsz}
+                    return False
+            held.pop(num, None)
+            done[num] = {"v": vp, "a": ap, "dur": dur, "size": vsz + asz}
+            return True
+
+        # 1) hacia atrás: los segmentos anteriores siguen disponibles por número
+        first = vsegs[0][0]
+        typical = vsegs[0][2] / ts
+        can_back = "$Number" in vrep["media"] and (arep is None or "$Number" in arep["media"])
+        if can_back:
+            n, got = first - 1, 0
+            while n >= 0 and got < CFG.backfill_max and not self.stop_flag:
+                batch = list(range(n, max(n - 6, -1), -1))
+                res = await asyncio.gather(*[grab(x, None, typical) for x in batch])
+                got += sum(1 for r in res if r)
+                self.rec_seconds = sum(x["dur"] for x in done.values())
+                if not all(res):
+                    break
+                n = batch[-1] - 1
+        for num in list(held):
+            finish(num)
+        back_secs = sum(x["dur"] for x in done.values())
+        if self.published:
+            self.live_start = datetime.fromtimestamp(float(self.published), CFG.tz)
+        else:
+            self.live_start = self.start - timedelta(seconds=back_secs)
+        if done:
             self.method = "segmentos"
 
-        async def read_track(x, key):
-            if x[key]:
-                return 200
-            u = x[key + "u"]
-            if not u:
-                return 0
-            code, data = await io.get(u)
-            if code != 200:
-                return code
-            # No guardar HTML de error o fragmentos MP4 cortados por la red.
-            if not self._valid_fragment(data):
-                return 0
-            path = folder / f"{key}_{x['n']:012d}"
-            path.write_bytes(data)
-            x[key] = path
-            x["size"] += len(data)
-            return 200
-
-        audio_denied = False
-
-        async def grab(x):
-            # Conservar cada pista correcta aunque falle la otra.
-            nonlocal audio_denied
-            code = await read_track(x, "v")
-            if code == 200 and ar and not audio_denied:
-                code = await read_track(x, "a")
-                if code in (401, 403):
-                    audio_denied = self._partial = True
-                    return 200
-            return code
-
-        async def recover():
-            # Solo se retrocede por número cuando la plantilla lo permite.
-            if not numbered or first <= 0:
-                return
-            missing = 0
-            for n in range(first-1, max(-1, first-1-CFG.backfill_max), -1):
-                if self.stop_flag or self._source_denied or io.paused():
-                    break
-                x = item(n, None, typical)
-                for attempt in range(2):
-                    async with io.history:
-                        code = await grab(x)
-                    if code in (200, 401, 403, 404, 410, 429) or self.stop_flag or (x["v"] and not x["au"]):
-                        break
-                    if not attempt:
-                        await asyncio.sleep(1)
-                if x["v"]:
-                    self._gaps += missing
-                    missing = 0
-                    accept(x)
-                else:
-                    missing += 1
-                if missing >= 2 or code in (401, 403, 429):
-                    break
-
-        def enqueue(rows, audio):
-            nonlocal prev
-            amap = {n: t for n, t, _ in list_segments(audio)} if audio else {}
-            for n, t, d in rows:
-                if n <= prev:
-                    if n in pending:
-                        x = pending[n]
-                        x["vu"] = segment_url(vr, n, t)
-                        if ar and (audio_numbered or n in amap):
-                            x["au"] = segment_url(ar, n, amap.get(n))
-                    continue
-                # Una actualización puede saltarse números si la red se demoró.
-                if n > prev + 1:
-                    if numbered and n - prev - 1 <= CFG.backfill_max:
-                        for k in range(prev+1, n):
-                            pending[k] = item(k, None, typical, amap.get(k))
-                    else:
-                        self._gaps += n - prev - 1
-                pending[n] = item(n, t, d / vr["timescale"], amap.get(n))
-                prev = n
-
-        async def current(x):
-            nonlocal last_new
-            code = await grab(x)
-            if code == 429:
-                return
-            if code in (401, 403):
-                self._source_denied = self._partial = True
-            x["tries"] += 1
-            if code == 200 or code in (401, 403, 410) or x["tries"] >= 3:
-                pending.pop(x["n"])
-                accept(x)
-                if x["v"]:
-                    last_new = time.monotonic()
-            else:
-                x["due"] = time.monotonic() + 2 ** (x["tries"] - 1)
-
-        def flush(final=False):
-            nonlocal elapsed, duration, total_bytes, next_space_check, size_limit
-            if not final and time.monotonic() >= next_space_check:
-                # Reservar espacio para las copias temporales de dos uniones simultáneas.
-                next_space_check = time.monotonic() + 30
-                active = max(1, len(self.app.global_recs))
-                free = shutil.disk_usage(self.dir).free
-                size_limit = min(CFG.part_max_bytes, max(32_000_000, free // (active + 4)))
-            if not done or (not final and duration < CFG.segment and total_bytes < size_limit):
-                return
-            # No emitir una parte hasta que se sepa si se recuperó el inicio.
-            before = min(pending, default=math.inf)
-            max_num = max(done)
-            batch, seconds, size = [], 0, 0
-            for n in sorted(done):
-                if n >= before:
-                    break
-                x = done[n]
-                batch.append(x)
-                seconds += x["dur"]
-                size += x["size"]
-                if seconds < CFG.segment and size < size_limit and (not final or n != max_num):
-                    continue
-                for part in batch:
-                    del done[part["n"]]
-                duration -= seconds
-                total_bytes -= size
-                self.part += 1
-                start = self.live_start + timedelta(seconds=elapsed)
-                task = asyncio.create_task(self._assemble(batch, vinit, ainit, start, self.part, self._join_task))
-                self._join_task = task
-                self._upl_tasks.append(task)
-                elapsed += seconds
-                batch, seconds, size = [], 0, 0
-
-        enqueue(initial, ar)
-        history = asyncio.create_task(recover())
-        misses, dynamic, started = 0, info["dynamic"], False
-        interval = min(4.0, max(1.0, typical))
-        next_update = time.monotonic() + interval
-        try:
-            while not self.stop_flag:
-                now = time.monotonic()
-                if io.paused():
-                    self._partial = True
-                    await asyncio.sleep(min(2, max(.1, io.until-now)))
-                    last_new = time.monotonic()
-                    continue
-                if history.done() and not started:
-                    try:
-                        await history
-                    except Exception:
-                        self._partial = True
-                    available = sum(x["dur"] for n, x in done.items() if n < first)
-                    available += sum(d / initial_scale for _, _, d in initial)
-                    if not published:
-                        self.live_start = self.start - timedelta(seconds=available)
-                    elif self.start.timestamp() - published > available + 2*typical:
-                        self._partial = True
-                    started = True
-                if started:
-                    flush()
-                if dynamic and now >= next_update:
-                    code, text = await io.manifest(url)
-                    if code in (401, 403, 410):
-                        self._source_denied = True
-                        self._partial = True
-                        break
-                    if code == 429:
-                        continue
-                    try:
-                        updated = parse_mpd(text, url)
-                        nv = next(r for r in updated["video"] if r["id"] == vr["id"])
-                        na = next((r for r in updated["audio"] if ar and r["id"] == ar["id"]), None)
-                        rows = list_segments(nv)
-                        if rows:
-                            vr = nv
-                            if na:
-                                ar = na
-                            enqueue(rows, na)
-                            interval = min(4.0, max(1.0, rows[-1][2] / vr["timescale"]))
-                        dynamic = updated["dynamic"]
-                        misses = 0
-                    except (ValueError, ET.ParseError, StopIteration):
-                        misses += 1
-                        if misses >= 5:
-                            self._partial = True
-                            break
-                    next_update = time.monotonic() + min(12, interval * 2**misses)
-                if time.monotonic() - last_new > (90 if self.method == "segmentos" else 40):
-                    self._partial = True
-                    break
-                # Alternar el extremo en vivo y el más antiguo de la ventana.
-                ready = [x for x in pending.values() if x["due"] <= time.monotonic()]
-                if ready:
-                    chunk = [ready[-1], *ready[:2]] if len(ready)>2 else ready
-                    results = await asyncio.gather(*(current(x) for x in chunk), return_exceptions=True)
-                    for result in results:
-                        if isinstance(result, Exception):
-                            raise result
-                    if self._source_denied:
-                        break
-                    continue
-                if not dynamic and not pending:
-                    break
-                wake = min((x["due"] for x in pending.values()), default=next_update)
-                await asyncio.sleep(max(.05, min(1, (min(wake, next_update) if dynamic else wake) - time.monotonic())))
-        except Exception as exc:
-            self._partial = True
-            self.dash_note = f"error durante la captura: {type(exc).__name__}"
-            log.exception("Captura interrumpida de @%s", self.user)
-        finally:
-            try:
-                await history
-            except Exception:
+        # 2) hacia adelante: lo que lista el manifiesto, hasta que el live termine
+        asm_next = min(done) if done else first
+        cum = 0.0
+        cur, dynamic = vsegs, info["dynamic"]
+        fails, misses = {}, 0
+        final_retry = False
+        t_start = last_new = time.time()
+        while True:
+            if self.app.dash_pause > time.monotonic():
                 self._partial = True
-                log.exception("No se completó el historial de @%s", self.user)
-            for x in pending.values():
-                accept(x)
-            pending.clear()
-            if not self.part and done:
-                available = sum(x["dur"] for n, x in done.items() if n <= initial[-1][0])
-                if not published:
-                    self.live_start = self.start - timedelta(seconds=available)
-                elif self.start.timestamp() - published > available + 2*typical:
+                if self.stop_flag:
+                    break
+                await asyncio.sleep(min(2, self.app.dash_pause - time.monotonic()))
+                last_new = time.time()
+                continue
+            # segmentos que ya salieron de la ventana del manifiesto y no se bajaron: hueco irrecuperable
+            # (antes el armado quedaba trabado esperándolos y luego se perdía video)
+            if cur:
+                # Evitar asignar millones de entradas si la numeración cambia de origen.
+                if cur[0][0] - max(done, default=asm_next) > max(CFG.backfill_max, 10000):
+                    for num in list(held):
+                        finish(num)
+                    cum, _ = await self._assemble_ready(done, asm_next, cum, vinit, ainit if arep else None, True)
+                    asm_next = cur[0][0]
                     self._partial = True
-            flush(True)
+                for num in range(asm_next, cur[0][0]):
+                    if num not in done:
+                        finish(num)
+            todo = [(num, t, d) for num, t, d in cur if num not in done and num >= asm_next]
+            for i in range(0, len(todo), 4):          # 4 segmentos a la vez: así nunca nos quedamos atrás
+                chunk = todo[i:i + 4]
+                res = await asyncio.gather(*[grab(n, t, d / ts) for n, t, d in chunk])
+                for (n, t, d), ok in zip(chunk, res):
+                    if ok:
+                        self.method = "segmentos"
+                        last_new = time.time()
+                    else:
+                        fails[n] = fails.get(n, 0) + 1
+                        if fails[n] >= 3:
+                            finish(n)
+                # Un fallo aislado no impide descargar los segmentos siguientes.
+                if self.app.dash_pause > time.monotonic():
+                    break
+            self.rec_seconds = sum(x["dur"] for x in done.values()) + cum
+            cum, asm_next = await self._assemble_ready(done, asm_next, cum, vinit, ainit if arep else None, False)
+            if self.app.dash_pause > time.monotonic():
+                continue
+            if self.method != "segmentos" and not held and time.time() - t_start > 40:
+                sess.close()
+                self.dash_note = f"no pude bajar segmentos (HTTP {last_code['v']})"
+                return False
+            if not dynamic and not self.stop_flag and not final_retry and any(
+                    n not in done and n >= asm_next for n, _, _ in cur):
+                # Última oportunidad para fragmentos pendientes, sin repetir los que ya llegaron.
+                final_retry = True
+                await asyncio.sleep(1)
+                continue
+            if self.stop_flag or not dynamic:
+                self._stop_reason = "señal de parada" if self.stop_flag else "manifiesto final"
+                break
+            if time.time() - last_new > 90:
+                self._stop_reason = "90 s sin fragmentos nuevos"
+                self._partial = True
+                break
+            await asyncio.sleep(1)
+            code, text = await asyncio.to_thread(fetch_manifest, url)
+            if code == 429:
+                self.app.dash_pause = time.monotonic() + 60
+                self._partial = True
+                continue
+            if code != 200:
+                misses += 1
+                if misses == 1:
+                    log.warning("Grabación @%s: actualización del manifiesto HTTP %s", self.user, code)
+                if code in (401, 403) or misses >= 5:
+                    self._stop_reason = f"manifiesto HTTP {code} ({misses} fallos)"
+                    self._partial = True
+                    break
+                await asyncio.sleep(min(2**(misses-1), 8))
+                continue
+            misses = 0
+            try:
+                info2 = parse_mpd(text, url)
+                nv = next((r for r in info2["video"] if r["id"] == vrep["id"]), None)
+                if nv:
+                    rows = list_segments(nv)
+                    if rows:
+                        cur = rows
+                        vrep = nv
+                        ts = nv["timescale"] or 1
+                    if info2["static"]:
+                        dynamic = False
+                    if arep:
+                        na = next((r for r in info2["audio"] if r["id"] == arep["id"]), None)
+                        if na:
+                            arep = na
+                            a_map = {n: t for n, t, _ in list_segments(na)}
+            except (ValueError, ET.ParseError, KeyError, TypeError):
+                # Una respuesta truncada no confirma el fin del directo.
+                continue
+        for num in list(held):
+            finish(num)
+        for n, _, _ in cur:
+            if n >= asm_next and n not in done:
+                finish(n)
+        if any(x["v"] for x in done.values()):
+            self.method = "segmentos"
+            self.rec_seconds = cum + sum(x["dur"] for x in done.values())
+        sess.close()
+        log.info("FIN CAPTURA @%s | %s | %.1f s | huecos=%d | sin audio=%d",
+                 self.user, self._stop_reason or "parada", self.rec_seconds, self._gaps, self._silent)
+        await self._assemble_ready(done, asm_next, cum, vinit, ainit if arep else None, True)
         return self.method == "segmentos"
 
-    @staticmethod
-    def _valid_fragment(data):
-        pos, moof, mdat = 0, False, False
-        while pos + 8 <= len(data):
-            size = int.from_bytes(data[pos:pos+4], "big")
-            tag = data[pos+4:pos+8]
-            header = 8
-            if size == 1:
-                size = int.from_bytes(data[pos+8:pos+16], "big")
-                header = 16
-            elif size == 0:
-                size = len(data)-pos
-            if size < header or pos + size > len(data):
-                return False
-            moof |= tag == b"moof" and size > header
-            mdat |= tag == b"mdat" and size > header
-            pos += size
-        return moof and mdat and pos == len(data)
+    async def _assemble_ready(self, done, asm_next, cum, vinit, ainit, final):
+        """Junta los segmentos en un video: se corta al llegar a 1 hora o al tope de tamaño de Telegram."""
+        while True:
+            if final and done:
+                asm_next = min(done)
+            nums, acc, size, n, reached = [], 0.0, 0, asm_next, False
+            while n in done:
+                nums.append(n)
+                acc += done[n]["dur"]
+                size += done[n].get("size", 0)
+                n += 1
+                if acc >= CFG.segment or size >= CFG.part_max_bytes:
+                    reached = True
+                    break
+            if not nums or (not reached and not final):
+                break
+            await self._assemble(nums, done, vinit, ainit, cum)
+            cum += acc
+            asm_next = n
+            for k in nums:
+                done.pop(k, None)
+            if final and not done:
+                break
+        return cum, asm_next
+
+    async def _assemble(self, nums, done, vinit, ainit, cum):
+        batch = [dict(n=n, dur=done[n]["dur"], start=None, v=Path(done[n]["v"]),
+                      a=Path(done[n]["a"]) if done[n]["a"] else None)
+                 for n in nums if done[n]["v"]]
+        if not batch:
+            return
+        self.part += 1
+        start = (self.live_start or self.start) + timedelta(seconds=cum)
+        task = asyncio.create_task(self._join(batch, Path(vinit), Path(ainit) if ainit else None,
+                                              start, self.part, self._join_task))
+        self._upl_tasks.append(task)
+        self._join_task = task
 
     @staticmethod
     def _inputs(batch, vinit, ainit, temp):
@@ -1637,7 +1598,7 @@ class Recording:
             args += ["-f", "concat", "-safe", "1", "-auto_convert", "0", "-i", str(index)]
         return args, total
 
-    async def _assemble(self, batch, vinit, ainit, start, idx, previous):
+    async def _join(self, batch, vinit, ainit, start, idx, previous):
         if previous:
             await asyncio.gather(previous, return_exceptions=True)
         path = os.path.join(self.dir, f"part_{idx:03d}.mp4")
@@ -1668,10 +1629,7 @@ class Recording:
 
     # ---- método de respaldo: ffmpeg lee el manifiesto directamente ----
     async def _run_ffmpeg(self, url):
-        async with self.app.dash_io.slots:
-            if self.app.dash_io.paused():
-                return
-            v, a, self.probe_err = await pick_best_streams(url)
+        v, a, self.probe_err = await pick_best_streams(url)
         maps = []
         if v is not None:
             maps += ["-map", f"0:{v}"]
@@ -1705,6 +1663,11 @@ class Recording:
                     self.proc.terminate()
         await err_task
         self.rc = self.proc.returncode
+        self._stop_reason = f"FFmpeg (código {self.rc})"
+        if self.rc and not self.stop_flag:
+            self._partial = True
+        log.info("FIN CAPTURA @%s | %s | parada solicitada=%s",
+                 self.user, self._stop_reason, self.stop_flag)
         if self.tail and not glob.glob(os.path.join(self.dir, "part_*.mkv")):
             log.warning("ffmpeg falló para @%s: %s", self.user, " | ".join(self.tail)[-400:])
         await self._upload_ready(final=True)
@@ -1877,8 +1840,9 @@ class App:
         self.t0 = time.time()
         self.stop_event = asyncio.Event()
         self.upload_sem = asyncio.Semaphore(2)
-        self.dash_io = DashIO()
+        self.segment_sem = asyncio.Semaphore(12)
         self.remux_sem = asyncio.Semaphore(2)
+        self.dash_pause = 0.0
         self.client.parse_mode = "html"
 
     @property
@@ -1961,14 +1925,7 @@ class App:
             return "⚪ " + html.escape(note) + "\nLos lives de las cuentas que sigues se graban solos cuando empiezan."
         if b["id"] in self.active:
             return "ℹ️ Ese live ya se está grabando."
-        grec = self.global_recs.get(b["id"])
-        if grec and not grec.finished:
-            grec.subscribers.add(self.uid)
-            self.active[b["id"]] = grec
-            return "ℹ️ Ese live ya se está grabando y también te enviaré el video."
-        if len(self.global_recs) >= CFG.max_recs:
-            return f"⚠️ El bot ya está grabando {CFG.max_recs} lives a la vez. Intenta en unos minutos."
-        status, mpd = await self.dash_io.manifest(b["url"])
+        status, mpd = await asyncio.to_thread(fetch_manifest, b["url"])
         if status != 200:
             return (f"⚪ Encontré el live de @{html.escape(b['username'])}, pero su video ya no responde "
                     f"(código {status}). Probablemente ya terminó.")
@@ -2113,7 +2070,7 @@ class App:
 
     def rec_status_text(self, rec):
         icon = "⏹" if rec.finished else "🔴"
-        head = f"{icon} @{rec.user}" + (" (terminó)" if rec.finished else " en vivo")
+        head = f"{icon} @{rec.user}" + (" (grabación cerrada)" if rec.finished else " en vivo")
         q = rec.quality_short()
         return head + f" · ⏱ {fmt_dur(rec.recorded_seconds())}" + (f" · 📺 {q}" if q else "")
 
@@ -2969,7 +2926,9 @@ class App:
                 for sub in rec.subscribers:
                     msg = f"✅ Live de @{rec.user} guardado ({rec.sent} video/s)."
                     if rec._partial or rec._gaps or rec._silent or rec.upload_failed:
-                        msg = f"⚠️ Live de @{rec.user} ({rec.sent} video/s). Puede faltar una parte del video o del audio."
+                        msg = f"⚠️ Grabación parcial de @{rec.user} ({rec.sent} video/s)."
+                        if rec._stop_reason:
+                            msg += " Cierre: " + rec._stop_reason
                     await self.notify(msg, sub)
             else:
                 self.fail_count[rec.id] = self.fail_count.get(rec.id, 0) + 1
